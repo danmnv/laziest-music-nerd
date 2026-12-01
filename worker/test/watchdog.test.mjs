@@ -88,7 +88,7 @@ test("the hourly Worker launches one normal check when the last success is stale
   const { options } = requests.at(-1);
   assert.equal(options.method, "POST");
   assert.equal(options.headers.Authorization, "Bearer actions-test-token");
-  assert.equal(options.redirect, "error");
+  assert.equal(options.redirect, "manual");
   assert.deepEqual(JSON.parse(options.body), { ref: "main", inputs: { mode: "run" } });
 
   setCompleted.run("2026-11-10T11:45:00Z");
@@ -127,6 +127,15 @@ test("the fallback records which request GitHub rejected", async () => {
   await hourly(10, 10);
   assert.deepEqual(requests.map(({ suffix }) => suffix), [""]);
   assert.equal(fallbackResult().result, "workflow-http-401");
+});
+
+test("the fallback rejects a redirect before querying or launching the workflow", async () => {
+  const requests = mockActions({ workflowStatus: 302 });
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 10);
+  assert.deepEqual(requests.map(({ suffix }) => suffix), [""]);
+  assert.equal(requests[0].options.redirect, "manual");
+  assert.equal(fallbackResult().result, "workflow-http-302");
 });
 
 test("silentFor: quiet under 3 hours, then the hours; once a day while it lasts", () => {

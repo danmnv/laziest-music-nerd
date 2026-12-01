@@ -2126,8 +2126,9 @@ async function dispatchReviewCheck(env, budget) {
   const request = async (suffix, stage, options) => {
     budget.left -= 1;
     try {
+      // Reject redirects below without forwarding the token. Older Workers dates do not support redirect: "error".
       const response = await fetch(workflow + suffix, {
-        headers, redirect: "error", signal: AbortSignal.timeout(8000), ...options,
+        headers, redirect: "manual", signal: AbortSignal.timeout(8000), ...options,
       });
       return response.ok ? { response } : { failure: `${stage}-http-${response.status}` };
     } catch (error) {
