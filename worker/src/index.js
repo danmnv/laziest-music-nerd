@@ -2123,29 +2123,36 @@ async function dispatchReviewCheck(env, budget) {
     Authorization: `Bearer ${env.REVIEW_DISPATCH_TOKEN}`,
     "User-Agent": "laziest-music-nerd-worker",
   };
-  const request = async (suffix, options) => {
+  const request = async (suffix, stage, options) => {
     budget.left -= 1;
-    const response = await fetch(workflow + suffix, {
-      headers, redirect: "error", signal: AbortSignal.timeout(8000), ...options,
-    });
-    if (!response.ok) throw new Error(`GitHub Actions HTTP ${response.status}`);
-    return response;
+    try {
+      const response = await fetch(workflow + suffix, {
+        headers, redirect: "error", signal: AbortSignal.timeout(8000), ...options,
+      });
+      return response.ok ? { response } : { failure: `${stage}-http-${response.status}` };
+    } catch (error) {
+      return { failure: `${stage}-${error.name === "TimeoutError" ? "timeout" : "network-error"}` };
+    }
   };
   // Honor a disabled workflow and let an existing run finish, including one still queued by GitHub.
-  const metadata = await request("");
-  if ((await metadata.json()).state !== "active") return false;
-  const history = await request("/runs?branch=main&per_page=10");
-  const { workflow_runs: runs } = await history.json();
-  if (!Array.isArray(runs)) throw new Error("GitHub Actions returned no workflow run list");
-  if (runs.some((run) => run.status !== "completed")) return false;
+  const metadata = await request("", "workflow");
+  if (metadata.failure) return metadata.failure;
+  const workflowState = (await metadata.response.json().catch(() => null))?.state;
+  if (typeof workflowState !== "string") return "workflow-invalid-response";
+  if (workflowState !== "active") return "workflow-inactive";
 
-  await request("/dispatches", {
+  const history = await request("/runs?branch=main&per_page=10", "history");
+  if (history.failure) return history.failure;
+  const runs = (await history.response.json().catch(() => null))?.workflow_runs;
+  if (!Array.isArray(runs)) return "history-invalid-response";
+  if (runs.some((run) => run.status !== "completed")) return "run-already-pending";
+
+  const launch = await request("/dispatches", "dispatch", {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify({ ref: "main", inputs: { mode: "run" } }),
   });
-  console.log("review check fallback dispatched");
-  return true;
+  return launch.failure || "dispatched";
 }
 
 // Alert on missing successful checks, even when new runs keep starting. Count from the old heartbeat on upgrade.
@@ -2154,18 +2161,22 @@ async function watchChecks(env, when, quiet, budget) {
     "('check_started', 'check_completed', 'check_seen', 'check_watch_since', 'check_alerted')").all();
   const st = Object.fromEntries(results.map((r) => [r.key, r.value]));
   const last = st.check_completed || st.check_seen || st.check_watch_since;
+  const age = when.getTime() - Date.parse(last);
+  let fallbackResult;
+  if (!env.REVIEW_DISPATCH_TOKEN) fallbackResult = "token-not-bound";
+  else if (!env.CODE_REPO) fallbackResult = "repo-not-configured";
+  else if (!Number.isFinite(age)) fallbackResult = "no-check-timestamp";
+  else if (age < REVIEW_CHECK_INTERVAL_MS) fallbackResult = "recent-check";
+  else fallbackResult = await dispatchReviewCheck(env, budget).catch(() => "unexpected-error");
+
+  // Retain just the latest decision, with no token or response body, even when Workers Logs is disabled.
+  await setSetting(env, "check_fallback_result", JSON.stringify({ at: when.toISOString(), result: fallbackResult }))
+    .catch(() => console.log("could not save review check fallback result", fallbackResult));
   if (!last) return setSetting(env, "check_watch_since", when.toISOString());
-  let dispatched = false;
-  if (env.REVIEW_DISPATCH_TOKEN && env.CODE_REPO && when.getTime() - Date.parse(last) >= REVIEW_CHECK_INTERVAL_MS) {
-    dispatched = await dispatchReviewCheck(env, budget).catch((error) => {
-      console.log("review check fallback failed", error.message);
-      return false;
-    });
-  }
   const h = silentFor(last, st.check_alerted, when);
   if (!h || quiet) return;
   const recentStart = st.check_started && !silentFor(st.check_started, null, when);
-  const detail = dispatched ? "Отправил резервный запуск в GitHub Actions." :
+  const detail = fallbackResult === "dispatched" ? "Отправил резервный запуск в GitHub Actions." :
     recentStart ? "Запуски есть. Проверь ошибки проверки и сохранения данных." : "Новых запусков не видно.";
   const where = env.CODE_REPO ? `\n\nЗапуски: https://github.com/${env.CODE_REPO}/actions` : "";
   const d = await tellOwner(env, `⚠️ Проверка новых обзоров не завершалась успешно уже ${h} ч. ${detail}${where}`);
