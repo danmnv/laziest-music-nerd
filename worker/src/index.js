@@ -215,7 +215,6 @@ export default {
     // «Лучшее за две недели» is off for now (owner, 2026-11-02); DIGEST = "1" in wrangler.toml turns it back on
     if (event.cron === "0 7 * * SUN") { if (env.DIGEST === "1") ctx.waitUntil(sendDigest(env)); }
     else if (event.cron === RELEASES_CRON) ctx.waitUntil(watchReleases(env, new Date(event.scheduledTime || Date.now())));
-    else if (event.cron === REVIEW_PROBE_CRON) ctx.waitUntil(probeReviewFallback(env, new Date(event.scheduledTime || Date.now())));
     else if (event.cron === "0 9 * * *") ctx.waitUntil((async () => {
       const budget = { left: DAILY_BUDGET - 5 }; // setCommands: a setting, and when the commands change, Telegram and a setting; the tokens' reminder
       await setCommands(env);
@@ -2116,18 +2115,8 @@ async function tellOwner(env, text) {
 }
 
 const REVIEW_CHECK_INTERVAL_MS = 60 * 60 * 1000;
-const REVIEW_PROBE_CRON = "* 19,20 1 12 *";
 
-async function probeReviewFallback(env, when) {
-  // Minute-level scheduling lets the probe fire as soon as Cloudflare has propagated it.
-  // After one attempt, or by 23:25 Moscow on 1 Dec 2026, every subsequent tick is a no-op.
-  if (when.getUTCFullYear() !== 2026 || when.getTime() >= Date.UTC(2026, 11, 1, 20, 25)) return;
-  const claim = await env.DB.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?,?)")
-    .bind("check_fallback_probe_2026_12_01", when.toISOString()).run();
-  if (claim.meta.changes === 1) await watchChecks(env, when, true, { left: 3 }, "dry");
-}
-
-async function dispatchReviewCheck(env, budget, mode) {
+async function dispatchReviewCheck(env, budget) {
   const workflow = `https://api.github.com/repos/${env.CODE_REPO}/actions/workflows/check.yml`;
   const headers = {
     Accept: "application/vnd.github+json",
@@ -2161,13 +2150,13 @@ async function dispatchReviewCheck(env, budget, mode) {
   const launch = await request("/dispatches", "dispatch", {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({ ref: "main", inputs: { mode } }),
+    body: JSON.stringify({ ref: "main", inputs: { mode: "run" } }),
   });
   return launch.failure || "dispatched";
 }
 
 // Alert on missing successful checks, even when new runs keep starting. Count from the old heartbeat on upgrade.
-async function watchChecks(env, when, quiet, budget, mode = "run") {
+async function watchChecks(env, when, quiet, budget) {
   const { results } = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN " +
     "('check_started', 'check_completed', 'check_seen', 'check_watch_since', 'check_alerted')").all();
   const st = Object.fromEntries(results.map((r) => [r.key, r.value]));
@@ -2178,7 +2167,7 @@ async function watchChecks(env, when, quiet, budget, mode = "run") {
   else if (!env.CODE_REPO) fallbackResult = "repo-not-configured";
   else if (!Number.isFinite(age)) fallbackResult = "no-check-timestamp";
   else if (age < REVIEW_CHECK_INTERVAL_MS) fallbackResult = "recent-check";
-  else fallbackResult = await dispatchReviewCheck(env, budget, mode).catch(() => "unexpected-error");
+  else fallbackResult = await dispatchReviewCheck(env, budget).catch(() => "unexpected-error");
 
   // Retain just the latest decision, with no token or response body, even when Workers Logs is disabled.
   await setSetting(env, "check_fallback_result", JSON.stringify({ at: when.toISOString(), result: fallbackResult }))
