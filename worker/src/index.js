@@ -2114,17 +2114,59 @@ async function tellOwner(env, text) {
   return tg(env, "sendMessage", { chat_id: Number(env.OWNER_ID), text, link_preview_options: { is_disabled: true } });
 }
 
+const REVIEW_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+
+async function dispatchReviewCheck(env, budget) {
+  const workflow = `https://api.github.com/repos/${env.CODE_REPO}/actions/workflows/check.yml`;
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${env.REVIEW_DISPATCH_TOKEN}`,
+    "User-Agent": "laziest-music-nerd-worker",
+  };
+  const request = async (suffix, options) => {
+    budget.left -= 1;
+    const response = await fetch(workflow + suffix, {
+      headers, redirect: "error", signal: AbortSignal.timeout(8000), ...options,
+    });
+    if (!response.ok) throw new Error(`GitHub Actions HTTP ${response.status}`);
+    return response;
+  };
+  // Honor a disabled workflow and let an existing run finish, including one still queued by GitHub.
+  const metadata = await request("");
+  if ((await metadata.json()).state !== "active") return false;
+  const history = await request("/runs?branch=main&per_page=10");
+  const { workflow_runs: runs } = await history.json();
+  if (!Array.isArray(runs)) throw new Error("GitHub Actions returned no workflow run list");
+  if (runs.some((run) => run.status !== "completed")) return false;
+
+  await request("/dispatches", {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ ref: "main", inputs: { mode: "run" } }),
+  });
+  console.log("review check fallback dispatched");
+  return true;
+}
+
 // Alert on missing successful checks, even when new runs keep starting. Count from the old heartbeat on upgrade.
-async function watchChecks(env, when, quiet) {
+async function watchChecks(env, when, quiet, budget) {
   const { results } = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN " +
     "('check_started', 'check_completed', 'check_seen', 'check_watch_since', 'check_alerted')").all();
   const st = Object.fromEntries(results.map((r) => [r.key, r.value]));
   const last = st.check_completed || st.check_seen || st.check_watch_since;
   if (!last) return setSetting(env, "check_watch_since", when.toISOString());
+  let dispatched = false;
+  if (env.REVIEW_DISPATCH_TOKEN && env.CODE_REPO && when.getTime() - Date.parse(last) >= REVIEW_CHECK_INTERVAL_MS) {
+    dispatched = await dispatchReviewCheck(env, budget).catch((error) => {
+      console.log("review check fallback failed", error.message);
+      return false;
+    });
+  }
   const h = silentFor(last, st.check_alerted, when);
   if (!h || quiet) return;
   const recentStart = st.check_started && !silentFor(st.check_started, null, when);
-  const detail = recentStart ? "Запуски есть. Проверь ошибки проверки и сохранения данных." : "Новых запусков не видно.";
+  const detail = dispatched ? "Отправил резервный запуск в GitHub Actions." :
+    recentStart ? "Запуски есть. Проверь ошибки проверки и сохранения данных." : "Новых запусков не видно.";
   const where = env.CODE_REPO ? `\n\nЗапуски: https://github.com/${env.CODE_REPO}/actions` : "";
   const d = await tellOwner(env, `⚠️ Проверка новых обзоров не завершалась успешно уже ${h} ч. ${detail}${where}`);
   if (d.ok) await setSetting(env, "check_alerted", when.toISOString());
@@ -2152,7 +2194,7 @@ const RELEASE_CARD_COST = 7; // Deezer album, archive, reviews, Wikipedia (up to
 async function watchReleases(env, when) {
   const budget = { left: RELEASE_BUDGET - 4 }; // the watchdog: its two settings in one query, a message, a setting
   const quiet = quietHour(when);
-  await watchChecks(env, when, quiet).catch((e) => console.log("watchdog failed", e.stack));
+  await watchChecks(env, when, quiet, budget).catch((e) => console.log("watchdog failed", e.stack));
   if (!quiet) await tellNewReleases(env, budget); // news found earlier goes first
   await checkArtists(env, when, budget);
   if (!quiet && !budget.throttled) await tellNewReleases(env, budget); // then this run's, if requests are left

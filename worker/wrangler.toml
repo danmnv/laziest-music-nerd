@@ -20,6 +20,7 @@ database_id = "REPLACED_BY_DEPLOY_WORKFLOW"
 
 # Secrets (set by the deploy workflow, never in this file):
 # TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET, ACTIONS_SECRET, SESSION_SECRET, OWNER_ID
+# Optional secret set in Cloudflare: REVIEW_DISPATCH_TOKEN (see docs/restore-everything.md).
 
 [triggers]
 crons = ["0 9 * * *", "0 7 * * SUN", "30 * * * *"]   # напоминания — каждый день в 12:00 МСК; дайджест — воскресенье 10:00 МСК, по чётным неделям; новые альбомы артистов, за которыми следят, — каждый час
