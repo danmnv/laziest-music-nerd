@@ -49,7 +49,7 @@ const post = (path, body, secret = "a") => worker.fetch(new Request(`https://w${
 const setting = (key) => db.prepare("SELECT value FROM settings WHERE key=?").get(key)?.value;
 const seen = (iso) => db.prepare("INSERT INTO settings (key, value) VALUES ('check_seen', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(iso);
 
-function mockActions({ state = "active", runs = [], status = 204 } = {}) {
+function mockActions({ state = "active", runs = [], status = 204, workflowStatus = 200 } = {}) {
   const requests = [];
   const otherFetch = globalThis.fetch;
   const url = "https://api.github.com/repos/o/code/actions/workflows/check.yml";
@@ -58,7 +58,7 @@ function mockActions({ state = "active", runs = [], status = 204 } = {}) {
     if (!String(input).startsWith(url)) return otherFetch(input, options);
     const suffix = String(input).slice(url.length);
     requests.push({ suffix, options });
-    if (!suffix) return Response.json({ state });
+    if (!suffix) return Response.json({ state }, { status: workflowStatus });
     if (suffix.startsWith("/runs?")) return Response.json({ workflow_runs: runs });
     assert.equal(suffix, "/dispatches");
     return new Response(null, { status });
@@ -66,15 +66,25 @@ function mockActions({ state = "active", runs = [], status = 204 } = {}) {
   return requests;
 }
 
+const fallbackResult = () => JSON.parse(setting("check_fallback_result"));
+
+test("the Worker records when the dispatch token is missing", async () => {
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 10);
+  assert.deepEqual(fallbackResult(), { at: "2026-11-10T10:30:00.000Z", result: "token-not-bound" });
+});
+
 test("the hourly Worker launches one normal check when the last success is stale", async () => {
   const requests = mockActions({ runs: [{ status: "completed" }] });
   const setCompleted = db.prepare("INSERT OR REPLACE INTO settings VALUES ('check_completed', ?)");
   setCompleted.run("2026-11-10T10:00:00Z");
   await hourly(10, 10);
   assert.equal(requests.length, 0, "the last successful check is recent");
+  assert.equal(fallbackResult().result, "recent-check");
 
   await hourly(10, 11);
   assert.deepEqual(requests.map(({ suffix }) => suffix), ["", "/runs?branch=main&per_page=10", "/dispatches"]);
+  assert.deepEqual(fallbackResult(), { at: "2026-11-10T11:30:00.000Z", result: "dispatched" });
   const { options } = requests.at(-1);
   assert.equal(options.method, "POST");
   assert.equal(options.headers.Authorization, "Bearer actions-test-token");
@@ -91,6 +101,7 @@ test("the fallback leaves a manually disabled workflow alone", async () => {
   seen("2026-11-10T08:00:00Z");
   await hourly(10, 10);
   assert.deepEqual(requests.map(({ suffix }) => suffix), [""]);
+  assert.equal(fallbackResult().result, "workflow-inactive");
 });
 
 test("the fallback waits when GitHub already has a queued review check", async () => {
@@ -98,6 +109,7 @@ test("the fallback waits when GitHub already has a queued review check", async (
   seen("2026-11-10T08:00:00Z");
   await hourly(10, 10);
   assert.deepEqual(requests.map(({ suffix }) => suffix), ["", "/runs?branch=main&per_page=10"]);
+  assert.equal(fallbackResult().result, "run-already-pending");
 });
 
 test("the watchdog still reports a long outage if GitHub rejects the fallback", async () => {
@@ -105,7 +117,16 @@ test("the watchdog still reports a long outage if GitHub rejects the fallback", 
   seen("2026-11-10T08:00:00Z");
   await hourly(10, 11);
   assert.equal(requests.at(-1).suffix, "/dispatches");
+  assert.equal(fallbackResult().result, "dispatch-http-403");
   assert.match(sent[0].text, /не завершалась успешно уже 3 ч.*Новых запусков не видно/);
+});
+
+test("the fallback records which request GitHub rejected", async () => {
+  const requests = mockActions({ workflowStatus: 401 });
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 10);
+  assert.deepEqual(requests.map(({ suffix }) => suffix), [""]);
+  assert.equal(fallbackResult().result, "workflow-http-401");
 });
 
 test("silentFor: quiet under 3 hours, then the hours; once a day while it lasts", () => {
