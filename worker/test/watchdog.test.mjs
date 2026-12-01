@@ -49,6 +49,65 @@ const post = (path, body, secret = "a") => worker.fetch(new Request(`https://w${
 const setting = (key) => db.prepare("SELECT value FROM settings WHERE key=?").get(key)?.value;
 const seen = (iso) => db.prepare("INSERT INTO settings (key, value) VALUES ('check_seen', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(iso);
 
+function mockActions({ state = "active", runs = [], status = 204 } = {}) {
+  const requests = [];
+  const otherFetch = globalThis.fetch;
+  const url = "https://api.github.com/repos/o/code/actions/workflows/check.yml";
+  env.REVIEW_DISPATCH_TOKEN = "actions-test-token";
+  globalThis.fetch = async (input, options) => {
+    if (!String(input).startsWith(url)) return otherFetch(input, options);
+    const suffix = String(input).slice(url.length);
+    requests.push({ suffix, options });
+    if (!suffix) return Response.json({ state });
+    if (suffix.startsWith("/runs?")) return Response.json({ workflow_runs: runs });
+    assert.equal(suffix, "/dispatches");
+    return new Response(null, { status });
+  };
+  return requests;
+}
+
+test("the hourly Worker launches one normal check when the last success is stale", async () => {
+  const requests = mockActions({ runs: [{ status: "completed" }] });
+  const setCompleted = db.prepare("INSERT OR REPLACE INTO settings VALUES ('check_completed', ?)");
+  setCompleted.run("2026-11-10T10:00:00Z");
+  await hourly(10, 10);
+  assert.equal(requests.length, 0, "the last successful check is recent");
+
+  await hourly(10, 11);
+  assert.deepEqual(requests.map(({ suffix }) => suffix), ["", "/runs?branch=main&per_page=10", "/dispatches"]);
+  const { options } = requests.at(-1);
+  assert.equal(options.method, "POST");
+  assert.equal(options.headers.Authorization, "Bearer actions-test-token");
+  assert.equal(options.redirect, "error");
+  assert.deepEqual(JSON.parse(options.body), { ref: "main", inputs: { mode: "run" } });
+
+  setCompleted.run("2026-11-10T11:45:00Z");
+  await hourly(10, 12);
+  assert.equal(requests.length, 3, "a successful check clears the need for a fallback");
+});
+
+test("the fallback leaves a manually disabled workflow alone", async () => {
+  const requests = mockActions({ state: "disabled_manually" });
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 10);
+  assert.deepEqual(requests.map(({ suffix }) => suffix), [""]);
+});
+
+test("the fallback waits when GitHub already has a queued review check", async () => {
+  const requests = mockActions({ runs: [{ status: "queued" }] });
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 10);
+  assert.deepEqual(requests.map(({ suffix }) => suffix), ["", "/runs?branch=main&per_page=10"]);
+});
+
+test("the watchdog still reports a long outage if GitHub rejects the fallback", async () => {
+  const requests = mockActions({ status: 403 });
+  seen("2026-11-10T08:00:00Z");
+  await hourly(10, 11);
+  assert.equal(requests.at(-1).suffix, "/dispatches");
+  assert.match(sent[0].text, /не завершалась успешно уже 3 ч.*Новых запусков не видно/);
+});
+
 test("silentFor: quiet under 3 hours, then the hours; once a day while it lasts", () => {
   const now = new Date("2026-11-10T12:00:00Z");
   assert.equal(silentFor(null, null, now), 0);
