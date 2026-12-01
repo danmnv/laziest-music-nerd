@@ -42,6 +42,12 @@ def priority_review(a):
     return decade_tens.includes(a) or (a.get("score") == 10 and not a.get("classic"))
 
 
+def youtube_only_review(a):
+    """Album reviews indexed by their YouTube video ID rather than a TND post ID."""
+    return (len(a["id"]) == 11 and a["id"] == a.get("video_id")
+            and not any(a.get(k) for k in ("track", "dup_of", "non_review")))
+
+
 def full_brief(v):
     return bool(v.get("brief") and v.get("about") and v.get("src") != "short")
 
@@ -55,7 +61,8 @@ def targets(archive, reviews, done, transcribed=()):
     out = [tnd.tidy_entry(a) for a in archive]
     out = [a for a in out if a.get("artist_name") and a.get("album") and not a.get("track")
            and a["id"] not in done and a["id"] not in have
-           and (len(a["id"]) == 24 or (a["id"] in transcribed and priority_review(a)))]
+           and (len(a["id"]) == 24
+                or (a["id"] in transcribed and (priority_review(a) or youtube_only_review(a))))]
     return sorted(out, key=archive_order, reverse=True)
 
 

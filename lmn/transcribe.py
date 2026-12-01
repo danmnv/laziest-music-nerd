@@ -90,8 +90,8 @@ def todo(archive, data, done):
         a = tnd.tidy_entry(dict(entry))
         v = data.get(a["id"]) or {}
         short = v.get("src") == "short" or v.get("short") == "none"
-        missing_priority = briefs.priority_review(a) and not briefs.full_brief(v)
-        if not (short or missing_priority):
+        missing = (briefs.priority_review(a) or briefs.youtube_only_review(a)) and not briefs.full_brief(v)
+        if not (short or missing):
             continue
         retell = v.get("vf", 0) >= FAIL_MAX
         if retell and not (RETELL and v.get("vr") and v.get("vt", 0) < FAIL_MAX):  # only what models refused (RECITATION
