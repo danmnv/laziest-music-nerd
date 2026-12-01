@@ -129,6 +129,23 @@ test("the fallback records which request GitHub rejected", async () => {
   assert.equal(fallbackResult().result, "workflow-http-401");
 });
 
+test("the one-off cron dispatches only one dry run and sends no notifications", async () => {
+  const requests = mockActions();
+  seen("2026-12-01T10:52:10.427Z");
+  const probe = "* 19,20 1 12 *";
+  await run(probe, Date.UTC(2026, 11, 1, 20, 25));
+  assert.equal(requests.length, 0, "the probe has a deadline");
+  await run(probe, Date.UTC(2027, 11, 1, 20, 10));
+  assert.equal(requests.length, 0, "the probe does not repeat next year");
+  await run(probe, Date.UTC(2026, 11, 1, 20, 10));
+  await run(probe, Date.UTC(2026, 11, 1, 20, 11));
+  const dispatches = requests.filter(({ suffix }) => suffix === "/dispatches");
+  assert.equal(dispatches.length, 1);
+  assert.deepEqual(JSON.parse(dispatches[0].options.body), { ref: "main", inputs: { mode: "dry" } });
+  assert.equal(fallbackResult().result, "dispatched");
+  assert.equal(sent.length, 0);
+});
+
 test("silentFor: quiet under 3 hours, then the hours; once a day while it lasts", () => {
   const now = new Date("2026-11-10T12:00:00Z");
   assert.equal(silentFor(null, null, now), 0);
