@@ -1,7 +1,9 @@
 name: Проверка новых обзоров
 on:
   schedule:
-    - cron: "17,47 * * * *"   # дважды в час по расписанию; на деле GitHub запускает примерно раз в час (10.11.2026: промежутки 44–77 минут), поэтому слотов два
+    # GitHub can delay or skip a scheduled run, so leave two slots per hour.
+    - cron: "13 * * * *"
+    - cron: "43 * * * *"
   workflow_dispatch:
     inputs:
       mode:
