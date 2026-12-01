@@ -343,6 +343,24 @@ class BriefsFromTranscript(unittest.TestCase):
         self.assertEqual(data[self.archive[2]["id"]], self.data[self.archive[2]["id"]])
         self.assertTrue(briefs.finished(data[self.archive[0]["id"]], "both"))
 
+    def test_late_youtube_review_gets_a_video_brief(self):
+        video_id = "test-video1"
+        review = {**self.archive[0], "id": video_id, "video_id": video_id}
+        song = {**review, "id": "test-video2", "video_id": "test-video2", "track": True}
+        archive = [review, song]
+        (self.dir / "archive.json").write_text(json.dumps(archive))
+        (self.dir / "reviews.json").write_text(json.dumps([review]))
+        (self.dir / "briefs.json").write_text("{}")
+        with mock.patch.object(transcribe, "DATA", self.dir):
+            self.assertEqual([item["id"] for item in transcribe.todo(archive, {}, set())], [video_id])
+        self.assertEqual(briefs.targets(archive, [review], set()), [])
+
+        (self.dir / "transcripts" / f"{video_id}.txt").write_text(SPOKEN)
+        summ, data = self.go(LUNA)
+        self.assertEqual(summ.call_count, 1)
+        self.assertEqual(summ.call_args.args[1], SPOKEN.strip())
+        self.assertEqual(data[video_id]["src"], "video")
+
     def test_a_rewritten_retelling_keeps_what_transcribe_counted(self):
         k = self.archive[2]["id"]  # no transcript: a new prompt version writes its retelling again
         marks = {"vf": 2, "vr": ["a-lite", "b-lite"]}
