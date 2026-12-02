@@ -52,7 +52,7 @@ const seen = (iso) => db.prepare("INSERT INTO settings (key, value) VALUES ('che
 function mockActions({ state = "active", runs = [], status = 204, workflowStatus = 200 } = {}) {
   const requests = [];
   const otherFetch = globalThis.fetch;
-  const url = "https://api.github.com/repos/o/code/actions/workflows/check.yml";
+  const url = "https://api.github.com/repos/o/code/actions/workflows/review-check.yml";
   env.REVIEW_DISPATCH_TOKEN = "actions-test-token";
   globalThis.fetch = async (input, options) => {
     if (!String(input).startsWith(url)) return otherFetch(input, options);

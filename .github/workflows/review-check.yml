@@ -1,0 +1,22 @@
+name: Проверка новых обзоров
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run — обычная проверка, test — карточка только владельцу, dry — без отправки"
+        type: choice
+        default: run
+        options: [run, test, dry]
+
+permissions:
+  contents: read
+  actions: write   # check.yml starts the site build after saving new data.
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+    with:
+      mode: ${{ inputs.mode || 'run' }}
+    secrets: inherit
