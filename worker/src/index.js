@@ -2117,7 +2117,7 @@ async function tellOwner(env, text) {
 const REVIEW_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 async function dispatchReviewCheck(env, budget) {
-  const workflow = `https://api.github.com/repos/${env.CODE_REPO}/actions/workflows/check.yml`;
+  const workflow = `https://api.github.com/repos/${env.CODE_REPO}/actions/workflows/review-check.yml`;
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${env.REVIEW_DISPATCH_TOKEN}`,

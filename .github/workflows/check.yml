@@ -1,9 +1,11 @@
-name: Проверка новых обзоров
+name: Проверка новых обзоров (прежний ручной запуск)
 on:
-  schedule:
-    # GitHub can delay or skip a scheduled run, so leave two slots per hour.
-    - cron: "13 * * * *"
-    - cron: "43 * * * *"
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: run
+  # Keep the old dispatch URL usable by the deployed Worker during the switch.
   workflow_dispatch:
     inputs:
       mode:
