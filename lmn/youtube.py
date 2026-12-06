@@ -77,7 +77,9 @@ def parse_description(desc):
             out["classic"] = True
         elif v == "NOT BAD":
             out["not_bad"] = True
-        else:  # "GIGGENS LOVES IT/10": someone else's verdict
+        elif v.partition(" ")[0] == "GIGGENS":
+            # "GIGGENS LOVES IT/10" credits the guest. Other unrecognised verdicts
+            # can be Fantano's own, so let the sign-off or title identify the reviewer.
             out["guest"] = True
         if "loved-list" in m.group("rest"):
             out["loved"] = True
