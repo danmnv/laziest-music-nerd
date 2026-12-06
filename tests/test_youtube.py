@@ -75,6 +75,14 @@ class DescriptionTest(unittest.TestCase):
         d = youtube.parse_description(desc(meta, "", signoff="Y'all know this is just their opinion, right?"))
         self.assertTrue(d["guest"])
 
+    def test_custom_verdict_does_not_make_a_review_guest(self):
+        meta = "NINAJIRACHI - I LOVE MY COMPUTER, ALL MY FRIENDS ARE INSIDE IT / 2026 / NLV / EDM, ELECTROPOP, REMIXES"
+        title = "Ninajirachi - I Love My Computer, All My Friends Are Inside It ALBUM REVIEW"
+        review = youtube.review_from_video(video("o7iieQ7wZEo", title, desc(meta, "GOODREMIXALBUM/10"), 1))
+        self.assertFalse(review["guest"])
+        self.assertIsNone(review["score"])
+        self.assertTrue(youtube.parse_description(desc(meta, "GIGGENS LOVES IT/10", signoff=""))["guest"])
+
     def test_lowercase_and_semicolons(self):
         d = youtube.parse_description(desc("olivia rodrigo - you seem pretty sad / 2026 / geffen / alt-pop, new wave", "8/10",
                                            fav="fav tracks: drop dead; stupid song, the cure"))
