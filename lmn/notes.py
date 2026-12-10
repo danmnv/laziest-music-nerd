@@ -166,7 +166,7 @@ def fallback(artist, album, known=None, named=None, apple=None):
         except Exception as e:  # 404: no art for it; 503: the archive is busy, asked again at the next miss
             print(f"  ! cover art {artist} - {album}: {e}", file=sys.stderr)
     if not (keep.get("cv") and keep.get("t")):
-        d = musicbrainz.release_details(rg.get("releases") or [])
+        d = musicbrainz.release_details(rg.get("releases") or [], named)
         apple_url = d.get("apple")
         if apple_url != apple:
             add_apple(apple_url)

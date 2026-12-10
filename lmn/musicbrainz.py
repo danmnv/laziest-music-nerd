@@ -25,6 +25,11 @@ def norm(s):
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
+def _title_key(title):
+    """Compare title spelling across punctuation and accents, retaining every writing system."""
+    return "".join(c for c in unicodedata.normalize("NFKD", (title or "").casefold()) if c.isalnum())
+
+
 def _q(s):
     return '"' + s.replace('"', " ").replace("\\", " ") + '"'
 
@@ -49,6 +54,12 @@ def find_release_group(artist, album):
     # A title track often exists as a single too; prefer the album/EP.
     pref = {"Album": 0, "EP": 1, None: 2, "Other": 2, "Broadcast": 3, "Single": 4}
     rg, first = min(matches, key=lambda m: pref.get(m[0].get("primary-type"), 2))
+    # A local edition can precede the releases with the artist's album title in the search results.
+    title = _title_key(rg.get("title"))
+    releases = sorted(rg.get("releases") or [], key=lambda r: (
+        r.get("status") not in ("Official", None),
+        _title_key(r.get("title")) != title,
+    ))
     return {
         "rg_id": rg["id"],
         "artist_id": first["id"],
@@ -57,7 +68,7 @@ def find_release_group(artist, album):
         "type": rg.get("primary-type"),
         "secondary": rg.get("secondary-types", []),
         "date": rg.get("first-release-date"),
-        "releases": [r["id"] for r in rg.get("releases", [])],
+        "releases": [r["id"] for r in releases],
     }
 
 
@@ -83,9 +94,11 @@ def cover_url(rg_id):
     return f"https://coverartarchive.org/release-group/{rg_id}/front-500"
 
 
-def release_details(release_ids):
-    """Duration (minutes), tracklist and Bandcamp / smart-link URLs from the first release with full track lengths."""
+def release_details(release_ids, named=None):
+    """Choose a timed tracklist, preferring an edition whose titles agree with the tracks the reviewer names."""
     out = {"duration_min": None, "bandcamp": None, "smartlink": None, "apple": None, "tracks": None}
+    names = {_title_key(title) for title in named or ()} - {""}
+    best = (0, False)
     for rid in release_ids[:3]:
         try:
             d = _get(f"release/{rid}", inc="recordings+url-rels")
@@ -101,13 +114,26 @@ def release_details(release_ids):
             if not out["smartlink"] and is_smartlink(u):
                 out["smartlink"] = u
         tracks = [t for m in d.get("media", []) for t in m.get("tracks", [])]
-        if not out["duration_min"] and tracks and all(t.get("length") for t in tracks):
-            out["apple"] = apple  # the streaming ID for the edition that supplied the tracklist
-            out["duration_min"] = round(sum(t["length"] for t in tracks) / 60000)
-            out["tracks"] = [{"title": t.get("title") or (t.get("recording") or {}).get("title"), "sec": round(t["length"] / 1000)} for t in tracks]
+        # MusicBrainz pseudo-releases are alternative presentations, including translations and transliterations.
+        if d.get("status") != "Pseudo-Release" and tracks and all(t.get("length") for t in tracks):
+            recordings = [(t.get("recording") or {}).get("title") for t in tracks]
+            titles = [t.get("title") or recording for t, recording in zip(tracks, recordings)]
+            matches = len(names.intersection(map(_title_key, titles)))
+            recording_matches = len(names.intersection(map(_title_key, recordings)))
+            # Multiple matches can confirm that a translated edition points to recordings with the original titles.
+            use_recordings = (all(recordings) and recording_matches >= matches + 2
+                              and recording_matches * 2 >= len(names))
+            if use_recordings:
+                titles, matches = recordings, recording_matches
+            rank = (matches if matches >= 2 else 0, not use_recordings)
+            if not out["tracks"] or rank > best:
+                best = rank
+                out["apple"] = apple  # the streaming ID for the edition that supplied the tracklist
+                out["duration_min"] = round(sum(t["length"] for t in tracks) / 60000)
+                out["tracks"] = [{"title": title, "sec": round(t["length"] / 1000)} for title, t in zip(titles, tracks)]
         elif not out["tracks"] and apple and not out["apple"]:
             out["apple"] = apple
-        if out["duration_min"] and out["bandcamp"]:
+        if out["tracks"] and out["bandcamp"] and (len(names) < 2 or best == (len(names), True)):
             break
     return out
 

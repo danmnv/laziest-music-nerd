@@ -46,10 +46,11 @@ def enrich(rev, plaintext, archive, use_ai=True):
         r["links"]["songlink"] = found["release_page"]
     rg_cover = bool(rg)
     apple_for_edition = None
+    named = named_tracks(r)
     if rg:
         r["mb_release_group"] = rg["rg_id"]
-        det = _try("musicbrainz release", lambda: mb.release_details(rg["releases"]), {}) or {}
-        if links.fits(named_tracks(r), det.get("tracks")):
+        det = _try("musicbrainz release", lambda: mb.release_details(rg["releases"], named), {}) or {}
+        if links.fits(named, det.get("tracks")):
             r["duration_min"] = det.get("duration_min")
             r["tracks"] = det.get("tracks")
             apple_for_edition = det.get("apple")
@@ -67,7 +68,7 @@ def enrich(rev, plaintext, archive, use_ai=True):
             r["type"] = {"EP": "ep"}.get(rg.get("type")) or ("live" if "live" in sec else "mixtape" if "mixtape/street" in sec else None)
 
     dz = _try("deezer", lambda: links.deezer_album(artist, album)) if album else None
-    if dz and not links.fits(named_tracks(r), dz.get("tracks")):
+    if dz and not links.fits(named, dz.get("tracks")):
         # another release under the album's title: none of its cover, tracks or link; a later lookup tries again
         print(f"deezer: {dz['url']} has {len(dz['tracks'])} tracks, not the album Fantano reviewed: left out")
         dz = None
@@ -80,13 +81,13 @@ def enrich(rev, plaintext, archive, use_ai=True):
     r["links"].setdefault("bandcamp", links.bandcamp_search(artist, album))
     r["links"]["ytmusic"] = links.ytmusic_search(artist, album)
     needs_apple = not (dz and dz.get("cover") and r.get("tracks"))
-    am = checked_apple(apple_for_edition, artist, album, named_tracks(r)) if needs_apple else None
+    am = checked_apple(apple_for_edition, artist, album, named) if needs_apple else None
     # The release ID also finds albums that iTunes omits from a text search.
     apple = apple_for_edition if am else _try("apple music", lambda: links.apple_album(artist, album)) if album else None
     if apple:
         r["links"]["apple"] = apple
     if needs_apple and not am and apple != apple_for_edition:
-        am = checked_apple(apple, artist, album, named_tracks(r))
+        am = checked_apple(apple, artist, album, named)
     if am and am.get("tracks") and not r.get("tracks"):
         r["tracks"] = am["tracks"]
         if all(t["sec"] for t in am["tracks"]):
