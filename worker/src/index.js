@@ -22,6 +22,7 @@ import { untitled, sortOut, quietHour, ruDate, RECHECK_HOURS } from "./releases.
 import { EMOJI, ce, plainEmoji } from "./emoji.mjs";
 import { topAlbum, topCritics, loadVariants, searchVariants, variantsOf, matchVariant, variantYear, fullName } from "./top.mjs";
 import { silentFor, daysLeft, TOKEN_WARN_DAYS, ALERTS } from "./watchdog.mjs";
+import { ACTIONS_CRON, runActionsCron } from "./actions-cron.mjs";
 
 // «later» is shown as «Послушать потом» since 2026-11-02 (the owner: «может быть отложенное должно называться послушать потом»)
 const STATUS_LABEL = { later: "⏳ послушать потом", done: "✓ прослушано", nope: "✗ не понравилось" };
@@ -225,6 +226,7 @@ export default {
   async scheduled(event, env, ctx) {
     // «Лучшее за две недели» is off for now (owner, 2026-11-02); DIGEST = "1" in wrangler.toml turns it back on
     if (event.cron === "0 7 * * SUN") { if (env.DIGEST === "1") ctx.waitUntil(sendDigest(env)); }
+    else if (event.cron === ACTIONS_CRON) ctx.waitUntil(runActionsCron(env, event.scheduledTime));
     else if (event.cron === RELEASES_CRON) ctx.waitUntil(watchReleases(env, new Date(event.scheduledTime || Date.now())));
     else if (event.cron === "0 9 * * *") ctx.waitUntil((async () => {
       const budget = { left: DAILY_BUDGET - 5 }; // setCommands: a setting, and when the commands change, Telegram and a setting; the tokens' reminder
@@ -2146,71 +2148,17 @@ async function tellOwner(env, text) {
   return tg(env, "sendMessage", { chat_id: Number(env.OWNER_ID), text, link_preview_options: { is_disabled: true } });
 }
 
-const REVIEW_CHECK_INTERVAL_MS = 60 * 60 * 1000;
-
-async function dispatchReviewCheck(env, budget) {
-  const workflow = `https://api.github.com/repos/${env.CODE_REPO}/actions/workflows/review-check.yml`;
-  const headers = {
-    Accept: "application/vnd.github+json",
-    Authorization: `Bearer ${env.REVIEW_DISPATCH_TOKEN}`,
-    "User-Agent": "laziest-music-nerd-worker",
-  };
-  const request = async (suffix, stage, options) => {
-    budget.left -= 1;
-    try {
-      // Reject redirects below without forwarding the token. Older Workers dates do not support redirect: "error".
-      const response = await fetch(workflow + suffix, {
-        headers, redirect: "manual", signal: AbortSignal.timeout(8000), ...options,
-      });
-      return response.ok ? { response } : { failure: `${stage}-http-${response.status}` };
-    } catch (error) {
-      return { failure: `${stage}-${error.name === "TimeoutError" ? "timeout" : "network-error"}` };
-    }
-  };
-  // Honor a disabled workflow and let an existing run finish, including one still queued by GitHub.
-  const metadata = await request("", "workflow");
-  if (metadata.failure) return metadata.failure;
-  const workflowState = (await metadata.response.json().catch(() => null))?.state;
-  if (typeof workflowState !== "string") return "workflow-invalid-response";
-  if (workflowState !== "active") return "workflow-inactive";
-
-  const history = await request("/runs?branch=main&per_page=10", "history");
-  if (history.failure) return history.failure;
-  const runs = (await history.response.json().catch(() => null))?.workflow_runs;
-  if (!Array.isArray(runs)) return "history-invalid-response";
-  if (runs.some((run) => run.status !== "completed")) return "run-already-pending";
-
-  const launch = await request("/dispatches", "dispatch", {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({ ref: "main", inputs: { mode: "run" } }),
-  });
-  return launch.failure || "dispatched";
-}
-
 // Alert on missing successful checks, even when new runs keep starting. Count from the old heartbeat on upgrade.
-async function watchChecks(env, when, quiet, budget) {
+async function watchChecks(env, when, quiet) {
   const { results } = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN " +
     "('check_started', 'check_completed', 'check_seen', 'check_watch_since', 'check_alerted')").all();
   const st = Object.fromEntries(results.map((r) => [r.key, r.value]));
   const last = st.check_completed || st.check_seen || st.check_watch_since;
-  const age = when.getTime() - Date.parse(last);
-  let fallbackResult;
-  if (!env.REVIEW_DISPATCH_TOKEN) fallbackResult = "token-not-bound";
-  else if (!env.CODE_REPO) fallbackResult = "repo-not-configured";
-  else if (!Number.isFinite(age)) fallbackResult = "no-check-timestamp";
-  else if (age < REVIEW_CHECK_INTERVAL_MS) fallbackResult = "recent-check";
-  else fallbackResult = await dispatchReviewCheck(env, budget).catch(() => "unexpected-error");
-
-  // Retain just the latest decision, with no token or response body, even when Workers Logs is disabled.
-  await setSetting(env, "check_fallback_result", JSON.stringify({ at: when.toISOString(), result: fallbackResult }))
-    .catch(() => console.log("could not save review check fallback result", fallbackResult));
   if (!last) return setSetting(env, "check_watch_since", when.toISOString());
   const h = silentFor(last, st.check_alerted, when);
   if (!h || quiet) return;
   const recentStart = st.check_started && !silentFor(st.check_started, null, when);
-  const detail = fallbackResult === "dispatched" ? "Отправил резервный запуск в GitHub Actions." :
-    recentStart ? "Запуски есть. Проверь ошибки проверки и сохранения данных." : "Новых запусков не видно.";
+  const detail = recentStart ? "Запуски есть. Проверь ошибки проверки и сохранения данных." : "Новых запусков не видно.";
   const where = env.CODE_REPO ? `\n\nЗапуски: https://github.com/${env.CODE_REPO}/actions` : "";
   const d = await tellOwner(env, `⚠️ Проверка новых обзоров не завершалась успешно уже ${h} ч. ${detail}${where}`);
   if (d.ok) await setSetting(env, "check_alerted", when.toISOString());
@@ -2238,7 +2186,7 @@ const RELEASE_CARD_COST = 7; // Deezer album, archive, reviews, Wikipedia (up to
 async function watchReleases(env, when) {
   const budget = { left: RELEASE_BUDGET - 4 }; // the watchdog: its two settings in one query, a message, a setting
   const quiet = quietHour(when);
-  await watchChecks(env, when, quiet, budget).catch((e) => console.log("watchdog failed", e.stack));
+  await watchChecks(env, when, quiet).catch((e) => console.log("watchdog failed", e.stack));
   if (!quiet) await tellNewReleases(env, budget); // news found earlier goes first
   await checkArtists(env, when, budget);
   if (!quiet && !budget.throttled) await tellNewReleases(env, budget); // then this run's, if requests are left

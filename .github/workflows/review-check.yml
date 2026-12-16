@@ -1,7 +1,6 @@
 name: Проверка новых обзоров
 on:
-  schedule:
-    - cron: "13,43 * * * *"
+  # Schedule is owned by worker/src/actions-cron.mjs. Keep the manual trigger.
   workflow_dispatch:
     inputs:
       mode:

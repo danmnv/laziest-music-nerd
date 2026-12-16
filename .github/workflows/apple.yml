@@ -1,7 +1,6 @@
 name: Ссылки на Apple Music
 on:
-  schedule:
-    - cron: "41 5 * * *"   # каждый день: сначала весь архив (~900 альбомов за запуск), потом новые обзоры и повтор ненайденных
+  # Schedule is owned by worker/src/actions-cron.mjs. Keep the manual trigger.
   workflow_dispatch:
     inputs:
       limit:
