@@ -1266,8 +1266,8 @@ test("a year-end post is collapsible, deduplicated and opens both existing and u
   const [post] = yearEndPosts();
   assert.equal(post.parse_mode, "HTML");
   assert.deepEqual(post.link_preview_options, { is_disabled: true });
-  assert.match(post.text, /^<b>Отдельные упоминания Фантано · 2026<\/b>\n/);
-  assert.match(post.text, /не вошли в итоговый топ/);
+  assert.match(post.text, /^<b>Honorable Mentions 2026<\/b>\n/);
+  assert.match(post.text, /Фантано открывает List Week подборкой музыки, которая ему понравилась, но не попала в итоговый топ\./);
   assert.match(post.text, /#ListWeek/);
   assert.match(post.text, /<blockquote expandable><b>Альбомы<\/b>/);
   assert.match(post.text, /href="https:\/\/youtu\.be\/mTkik_PXGnY"/);

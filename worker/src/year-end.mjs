@@ -48,8 +48,8 @@ export function yearEndReviewMatches(archive, artist, album, kind) {
 
 function heading(list) {
   const year = list.title.match(/(?:^|\D)(20\d{2})$/)?.[1];
+  if (list.kind === "mentions") return year ? `Honorable Mentions ${year}` : "Honorable Mentions";
   const titles = {
-    mentions: "Отдельные упоминания Фантано",
     best: "Лучшие альбомы по версии Фантано",
     worst: "Худшие альбомы по версии Фантано",
     eps: "Итоги года Фантано: EP",
@@ -63,7 +63,7 @@ export function renderYearEnd(env, id, list) {
   // on a retry; only newly persisted lists get the Russian layout.
   const localized = list.layout === 2;
   const title = localized ? heading(list) : list.title;
-  const intro = localized && list.kind === "mentions" ? "Альбомы, которые он выделил, хотя они не вошли в итоговый топ." : "";
+  const intro = localized && list.kind === "mentions" ? "Фантано открывает List Week подборкой музыки, которая ему понравилась, но не попала в итоговый топ." : "";
   const watch = `<a href="https://youtu.be/${id}">Смотреть видео</a>`;
   const tag = "#ListWeek";
   // Telegram measures visible text in UTF-16; budget for the first part's intro in every part.
