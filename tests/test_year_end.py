@@ -1,0 +1,144 @@
+"""List Week goes through the real Python entry point with fake YouTube, Gemini and Worker I/O."""
+import json
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from lmn import year_end as ye
+
+NOW = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+ID = "mTkik_PXGnY"
+# Release labels, not transcript order; the title and labels are from the official YouTube description.
+MENTIONS = [
+    ("Isobel", "scarlet"),
+    (".idk.", "e.t.d.s."),
+    ("leroy", "status update music"),
+    ("The Femcels", "I Have to Get Hotter"),
+    ("horsegiirL", "NATURE IS HEALING"),
+    ("2hollis", "Pirouette"),
+    ("Odor Eater", "But for Who?"),
+    ("Slayyyter", "wor$t man in america"),
+    ("slayr", "Half Blood (BloodLuxe)"),
+]
+UPLOAD = {"video_id": ID, "published": "2026-12-16T03:00:00Z", "title": "Honorable Mentions of 2026",
+          "desc": "\n\n".join(f"{a} - {b}\nListen: https://example.test\nReview: • {a} - {b} ALBUM REVIEW"
+                              for a, b in MENTIONS) + "\n=====\nIgnore - Footer"}
+# Public 2025 source: theneedledrop.com/opinion/worst-albums-of-2025/. The video description is alphabetical;
+# the creator's numbered account has the opposite presentation (10 down to 1).
+WORST = [
+    ("Tame Impala", "Deadbeat"), ("JACKBOYS & Travis Scott", "JACKBOYS 2"),
+    ("Royel Otis", "hickey"), ("mgk", "Lost Americana"), ("Morgan Wallen", "I'm the Problem"),
+    ("Jessie Murph", "Sex Hysteria"), ("Lil Darkie", "USD"), ("Sleep Token", "Even in Arcadia"),
+    ("KILL KARL", "SUCK ON MY ALBUM"), ("Will Smith", "Based on a True Story"),
+]
+
+
+def answer(pairs, ranked=False):
+    return {"complete": True, "items": [
+        {"artist": a, "album": b, "rank": len(pairs) - i if ranked else None,
+         "rank_source": "spoken" if ranked else None, "at": 20 + i * 42}
+        for i, (a, b) in enumerate(pairs)
+    ]}
+
+
+class YearEndTest(unittest.TestCase):
+    def test_recognises_fantanos_year_end_titles_only(self):
+        for title, spec in {
+            "Honorable Mentions of 2026": (2026, "mentions", None),
+            "Honourable Mentions for 2026": (2026, "mentions", None),
+            "Top 50 Albums of 2025": (2025, "best", 50),
+            "The 10 Worst Albums of 2026": (2026, "worst", 10),
+            "Worst Albums of 2025": (2025, "worst", None),
+            "Top 15 EPs of 2025": (2025, "eps", 15),
+            "Best Albums of 2026 So Far": None,
+            "TND Writers' Honorable Mentions of 2026": None,
+            "LET'S ARGUE: Worst & Overrated Albums of 2025": None,
+            "Worst Album Art of 2026": None,
+            "Artist: Worst to Best": None,
+            "Artist - Best Albums of 2026 ALBUM REVIEW": None,
+            "Top 10 Songs of 2026": None,
+        }.items():
+            with self.subTest(title=title):
+                self.assertEqual(ye.list_spec(title), spec)
+
+    def test_starts_with_current_honorable_mentions_not_past_list_week_or_regular_review(self):
+        later = dict(UPLOAD, title="Top 50 Albums of 2026", video_id="top2026_abc", published="2026-12-16T05:00:00Z")
+        ordinary = dict(UPLOAD, title="Isobel - scarlet ALBUM REVIEW", video_id="review_2026")
+        past = dict(UPLOAD, title="Top 50 Albums of 2025", video_id="gFwdyAkueB4", published="2025-12-21T12:00:00Z")
+        ids = [u["video_id"] for u, _ in ye.candidates([later, past, ordinary, UPLOAD, UPLOAD], NOW)]
+        self.assertEqual(ids, [ID, later["video_id"]])
+        january = datetime(2027, 1, 4, 12, tzinfo=timezone.utc)
+        self.assertEqual(len(ye.candidates([UPLOAD], january)), 1)
+        self.assertEqual(ye.candidates([UPLOAD], datetime(2027, 1, 16, tzinfo=timezone.utc)), [])
+
+    def test_honorable_mentions_never_numbered_and_in_video_order(self):
+        known = ye.description_items(UPLOAD["desc"])
+        self.assertEqual(len(known), 9)
+        # Deliberately different mock video order; the real video still needs analysis, not guessed description order.
+        mock_order = [MENTIONS[1], MENTIONS[0], *MENTIONS[2:]]
+        raw = answer([("IDK", mock_order[0][1]), *mock_order[1:]])
+        rows = ye.confirmed_items(raw, (2026, "mentions", None), known)
+        self.assertEqual([(r["artist"], r["album"]) for r in rows], mock_order)
+        self.assertTrue(all(r["rank"] is None for r in rows))
+
+    def test_worst_list_keeps_original_countdown_not_alphabetical_description(self):
+        known = ye.description_items("\n".join(f"{a} - {b}" for a, b in sorted(WORST)))
+        rows = ye.confirmed_items(answer(WORST, ranked=True), (2025, "worst", None), known)
+        self.assertEqual([(x["rank"], x["artist"]) for x in rows], [(10 - i, a) for i, (a, _) in enumerate(WORST)])
+
+    def test_rejects_unknown_positions_wrong_count_order_and_description_conflict(self):
+        names = [("Zebra", "A"), ("Bird", "B"), ("Aardvark", "C")]
+        known = ye.description_items("00:35 #3. Zebra - A\n1:02 #2. Bird - B\n01:02:12 #1. Aardvark - C")
+        spec = (2026, "best", 3)
+        self.assertEqual([x[-1] for x in known.values()], [3, 2, 1])
+        for mut in (
+            lambda a: a.update(complete=False),
+            lambda a: a["items"].pop(),
+            lambda a: a["items"][1].update(rank=None),
+            lambda a: a["items"][1].update(rank_source=None),
+            lambda a: a["items"][1].update(at=0),
+            lambda a: a["items"][1].update(artist="Wrong artist"),
+            lambda a: [r.update(rank=i + 1) for i, r in enumerate(a["items"])],
+        ):
+            data = answer(names, True)
+            mut(data)
+            self.assertIsNone(ye.confirmed_items(data, spec, known))
+
+    def test_run_requests_one_public_analysis_then_submits_complete_list(self):
+        raw = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(answer(MENTIONS))}]}}]}
+        with (
+            patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
+            patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
+            patch.object(ye.youtube, "latest_uploads", return_value=[UPLOAD]),
+            patch.object(ye.gemini, "generate", return_value=("fake", raw)) as ai,
+            patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": "analyse"},
+                                                          {"ok": True, "status": "posted"}]) as worker,
+        ):
+            ye.run(NOW)
+        self.assertEqual(ai.call_count, 1)
+        parts = ai.call_args.args[0]["contents"][0]["parts"]
+        self.assertEqual(parts[0], {"fileData": {"fileUri": f"https://www.youtube.com/watch?v={ID}"}})
+        self.assertNotIn("secret", parts[1]["text"])
+        self.assertEqual(worker.call_args_list[0].kwargs["json_body"], {"video_id": ID, "analyse": True})
+        sent = worker.call_args_list[1].kwargs["json_body"]
+        self.assertEqual(sent["video_id"], ID)
+        self.assertEqual(sent["list"]["kind"], "mentions")
+        self.assertEqual(len(sent["list"]["items"]), 9)
+
+    def test_pending_or_already_posted_list_does_not_spend_gemini(self):
+        with (
+            patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
+            patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
+            patch.object(ye.youtube, "latest_uploads", return_value=[UPLOAD]),
+            patch.object(ye.gemini, "generate") as ai,
+            patch.object(ye.http, "get_json", return_value={"ok": True, "status": "already_posted"}) as worker,
+        ):
+            ye.run(NOW)
+        worker.assert_called_once()
+        ai.assert_not_called()
+
+    def test_test_and_dry_modes_do_not_even_fetch_video(self):
+        for mode in ("test", "dry"):
+            with patch.dict("os.environ", {"MODE": mode}), patch.object(ye.watch, "worker") as worker:
+                ye.run(NOW)
+                worker.assert_not_called()

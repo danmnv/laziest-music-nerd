@@ -13,6 +13,7 @@ import { unpack, plain, artistKey, order, sharedTags } from "./archive.mjs";
 import { wikiCritics, wikiDiscography } from "./wiki.mjs";
 import { DISCOGRAPHY_RETENTION, deferMusicBrainzSlot, musicBrainzCatalog, takeMusicBrainzSlot } from "./mb-discography.mjs";
 import { startLink, openFromStart } from "./links.mjs";
+import { finishYearEnd, yearEndAlbum } from "./year-end.mjs";
 import { PAGE, OLD_DAYS, QFROM_MINUTES, lastHeard, after, before, nextAfter, laterReviews, daysOld, line as queueLine } from "./queue.mjs";
 import { searchArchive } from "./search.mjs";
 import { genresOf } from "./genres.mjs";
@@ -159,6 +160,16 @@ export default {
           if (!x.done) pending.push(String(r.id));
         }
         return json({ ok: true, sent, pending });
+      }
+      if (url.pathname === "/api/year-end" && req.method === "POST") {
+        if (!env.ACTIONS_SECRET || req.headers.get("Authorization") !== `Bearer ${env.ACTIONS_SECRET}`) {
+          return new Response("forbidden", { status: 403 });
+        }
+        const body = await req.json().catch(() => null);
+        const result = await finishYearEnd(env, body, (text) => tg(env, "sendMessage", {
+          chat_id: env.CHANNEL, text, parse_mode: "HTML", link_preview_options: { is_disabled: true },
+        }, AbortSignal.timeout(20_000)));
+        return json(result, result.ok ? 200 : 400);
       }
       if (url.pathname === "/api/heartbeat" && req.method === "POST") {
         if (req.headers.get("Authorization") !== `Bearer ${env.ACTIONS_SECRET}`) return new Response("forbidden", { status: 403 });
@@ -710,6 +721,7 @@ async function openCard(env, uid, open) {
   if (kind === "mb") return sendMbAlbum(env, uid, id, null);
   if (kind === "av") return openVariant(env, uid, id);
   if (kind === "wk") return sendWikiAlbum(env, uid, id);
+  if (kind === "ye") return sendYearEndAlbum(env, uid, id);
   if (kind === "q") return openQueueCard(env, uid, id);
   if (kind === "t") return sendTracklist(env, uid, id);
   if (kind === "da") { // «💿 Альбомы артиста» pressed in the channel before the bot was started (the "da" callback)
@@ -1281,9 +1293,28 @@ async function sendDeezerAlbum(env, uid, id) {
   });
 }
 
-async function sendUnreviewed(env, uid, x) {
+async function sendYearEndAlbum(env, uid, id) {
+  const row = await yearEndAlbum(env, id);
+  if (!row) return tg(env, "sendMessage", { chat_id: uid, text: "Не нашёл этот альбом из итогов года." });
+  const { artist, album: title, kind } = row;
+  const identity = JSON.stringify([fullName(artist), fullName(title), ""]);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
+  const key = "wk" + Array.from(digest.slice(0, 12), (b) => b.toString(16).padStart(2, "0")).join("");
+  return sendUnreviewed(env, uid, { artist, title, kind, key }, { exact: true });
+}
+
+async function sendUnreviewed(env, uid, x, { exact = false } = {}) {
   const [arch, variants] = await Promise.all([archive(env), loadVariants(env.SITE_URL)]);
   const editions = variantsOf(variants, x.artist, x.title);
+  if (exact) {
+    // An existing review should open just like it does from the pin. Don't substitute another edition/EP/guest review.
+    const exactTitle = fullName(selfTitled(x.artist, x.title));
+    const matches = arch.filter((a) => !a.track && !a.guest && (x.kind === "EP" ? a.type === "ep" : true) &&
+      fullName(a.artist_name) === fullName(x.artist) && fullName(selfTitled(a.artist_name, a.album)) === exactTitle);
+    if (matches.length === 1) return sendAlbum(env, uid, matches[0], "");
+    return sendCard(env, uid, await unreviewedCard(env, { ...x, liked: await isLiked(env, uid, x.key) }, arch,
+      { sharedTitle: matches.length > 1 || editions.length > 0 }));
+  }
   const match = matchVariant(editions, x.title, x.year);
   if (match) return sendVariant(env, uid, match, arch, x);
   const reviewed = editions.length
