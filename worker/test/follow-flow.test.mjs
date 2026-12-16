@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
+import { renderYearEnd, yearEndReviewMatches } from "../src/year-end.mjs";
 import { pack } from "../src/archive.mjs";
 import { ce, EMOJI } from "../src/emoji.mjs";
 
@@ -1265,7 +1266,9 @@ test("a year-end post is collapsible, deduplicated and opens both existing and u
   const [post] = yearEndPosts();
   assert.equal(post.parse_mode, "HTML");
   assert.deepEqual(post.link_preview_options, { is_disabled: true });
-  assert.match(post.text, /^<b>Honorable Mentions of 2026<\/b>\n/);
+  assert.match(post.text, /^<b>Honorable Mentions 2026<\/b>\n/);
+  assert.match(post.text, /Фантано открывает List Week подборкой музыки, которая ему понравилась, но не попала в итоговый топ\./);
+  assert.match(post.text, /#ListWeek/);
   assert.match(post.text, /<blockquote expandable><b>Альбомы<\/b>/);
   assert.match(post.text, /href="https:\/\/youtu\.be\/mTkik_PXGnY"/);
   const params = [...post.text.matchAll(/t\.me\/lmn_music_bot\?start=(ye_[A-Za-z0-9_-]+)"/g)].map((m) => m[1]);
@@ -1279,6 +1282,55 @@ test("a year-end post is collapsible, deduplicated and opens both existing and u
   dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
   assert.match(dm.caption || dm.text, /Radiohead — Kid A \(Other Edition\)/);
   assert.doesNotMatch(dm.caption || dm.text, /10\/10/, "don't substitute the review of a different edition");
+  assert.match(dm.caption || dm.text, /Не нашлось точной карточки обзора/);
+});
+
+const ISOBEL = { id: "xuCjUE4uU6Y", video_id: "xuCjUE4uU6Y", artist_name: "Isobel",
+  album: "scarlet", guest: true, score: null, published: "2026-12-11T04:23:46Z" };
+
+test("existing Honorable Mentions deep link opens the unscored guest review of Isobel, not Doja Cat", async () => {
+  archiveRows = [...ARCHIVE, ISOBEL, { id: "doja", artist_name: "Doja Cat", album: "Scarlet", score: 6 }];
+  await yearEnd({ list: { ...yearEndList, items: [{ artist: "Isobel", album: "scarlet", rank: null }] } });
+  // Old public posts already carry this start payload; no edit or replacement is needed.
+  await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?isobel")).default);
+  const dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
+  assert.match(dm.caption || dm.text, /Isobel — scarlet/);
+  assert.match(dm.caption || dm.text, /гостевой обзор/);
+  assert.match(JSON.stringify(dm), /xuCjUE4uU6Y/);
+  assert.doesNotMatch(dm.caption || dm.text, /\d+\/10|Не нашлось точной карточки|Doja Cat/);
+});
+
+test("List Week falls back to the exact fresh channel card when the archive has not caught up", async () => {
+  await yearEnd({ list: { ...yearEndList, items: [{ artist: "Isobel", album: "scarlet", rank: null }] } });
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url, options) => String(url).endsWith("reviews.json")
+    ? Promise.resolve(Response.json([ISOBEL])) : previous(url, options);
+  await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?recentIsobel")).default);
+  const dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
+  assert.match(dm.caption || dm.text, /гостевой обзор/);
+  assert.match(JSON.stringify(dm), /xuCjUE4uU6Y/);
+});
+
+test("List Week matches artist and edition strictly and does not invent an EP match", () => {
+  const archive = [ISOBEL, { ...ISOBEL, id: "single", track: true },
+    { ...ISOBEL, id: "other", album: "scarlet (Deluxe)" },
+    { ...ISOBEL, id: "doja", artist_name: "Doja Cat" },
+    { ...ISOBEL, id: "idk", artist_name: "IDK", album: "e.t.d.s." }];
+  assert.deepEqual(yearEndReviewMatches(archive, "Isobel", "SCARLET"), [ISOBEL]);
+  assert.deepEqual(yearEndReviewMatches(archive, "Isobel", "scarlet", "EP"), []);
+  assert.deepEqual(yearEndReviewMatches(archive, ".idk.", "e.t.d.s.").map((r) => r.id), ["idk"]);
+  assert.deepEqual(yearEndReviewMatches(archive, "Isobel", "scarlet (Live)"), []);
+});
+
+test("already-published English manifests keep their page layout and are never re-sent", async () => {
+  env.BOT_USERNAME = "lmn_music_bot";
+  const [old] = renderYearEnd(env, YEAR_END, yearEndList);
+  assert.match(old, /^<b>Honorable Mentions of 2026<\/b>/);
+  const save = db.prepare("INSERT INTO settings (key,value) VALUES (?,?)");
+  save.run(`year-end:${YEAR_END}:list`, JSON.stringify(yearEndList));
+  save.run(`year-end:${YEAR_END}:post:1`, "33");
+  assert.equal((await (await yearEnd({ analyse: true })).json()).status, "already_posted");
+  assert.deepEqual(yearEndPosts(), []);
 });
 
 test("a long numbered video keeps every position and only retries a definitely rejected part", async () => {

@@ -1,6 +1,8 @@
 // One immutable list per video. Save it before sending, so every deep link already works when its post goes out.
 // Only the authenticated Actions caller can submit lists. D1 claims, not a cache in the runner, prevent reposts.
 import { startLink } from "./links.mjs";
+import { selfTitled } from "./deezer.mjs";
+import { fullName } from "./top.mjs";
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const KINDS = new Set(["mentions", "best", "worst", "eps"]);
@@ -31,15 +33,43 @@ function validated(value) {
   if (!items.every((x) => x && safeText(x.artist, 500) && safeText(x.album, 500))) return null;
   if (ranked ? !(places.every((r, i) => r === i + 1) || places.every((r, i) => r === places.length - i))
              : places.some((r) => r !== null)) return null;
-  return { title: value.title, kind: value.kind, items: items.map(({ artist, album, rank }) => ({ artist, album, rank })) };
+  return { layout: 2, title: value.title, kind: value.kind, items: items.map(({ artist, album, rank }) => ({ artist, album, rank })) };
+}
+
+// A guest review is a real card too. Never match on the title alone, relax an edition,
+// or pick one of multiple reviews of an identically named release by guesswork.
+export function yearEndReviewMatches(archive, artist, album, kind) {
+  const wantedArtist = fullName(artist);
+  const wantedTitle = fullName(selfTitled(artist, album));
+  if (!wantedArtist || !wantedTitle) return [];
+  return archive.filter((a) => !a.track && !a.non_review && !a.dup_of && (kind !== "EP" || a.type === "ep") &&
+    fullName(a.artist_name) === wantedArtist && fullName(selfTitled(a.artist_name, a.album)) === wantedTitle);
+}
+
+function heading(list) {
+  const year = list.title.match(/(?:^|\D)(20\d{2})$/)?.[1];
+  if (list.kind === "mentions") return year ? `Honorable Mentions ${year}` : "Honorable Mentions";
+  const titles = {
+    best: "Лучшие альбомы по версии Фантано",
+    worst: "Худшие альбомы по версии Фантано",
+    eps: "Итоги года Фантано: EP",
+  };
+  return titles[list.kind] + (year ? ` · ${year}` : "");
 }
 
 export function renderYearEnd(env, id, list) {
   const label = list.kind === "eps" ? "EP" : "Альбомы";
+  // An older manifest can have already-sent pages. Preserve the exact partition
+  // on a retry; only newly persisted lists get the Russian layout.
+  const localized = list.layout === 2;
+  const title = localized ? heading(list) : list.title;
+  const intro = localized && list.kind === "mentions" ? "Фантано открывает List Week подборкой музыки, которая ему понравилась, но не попала в итоговый топ." : "";
   const watch = `<a href="https://youtu.be/${id}">Смотреть видео</a>`;
-  // Telegram measures the visible text after parsing. JS length counts UTF-16 units, including both halves of an
-  // emoji; reserve room for a continuation heading (at most 100 parts) and keep each HTML entity in one message.
-  const room = MESSAGE_LIMIT - (list.title + "\nСмотреть видео\n\n" + label + " · 100/100\n").length;
+  const tag = "#ListWeek";
+  // Telegram measures visible text in UTF-16; budget for the first part's intro in every part.
+  const room = MESSAGE_LIMIT - (localized
+    ? [title, intro, "Смотреть видео", tag, "", label + " · 100/100", ""].join("\n").length
+    : (title + "\nСмотреть видео\n\n" + label + " · 100/100\n").length);
   const pages = [[]];
   let size = 0;
   for (const [i, item] of list.items.entries()) {
@@ -56,7 +86,8 @@ export function renderYearEnd(env, id, list) {
   }
   return pages.map((rows, i) => {
     const part = pages.length > 1 ? ` · ${i + 1}/${pages.length}` : "";
-    return `<b>${escape(list.title)}</b>\n${watch}\n\n<blockquote expandable><b>${label}${part}</b>\n${rows.join("\n")}</blockquote>`;
+    const head = [`<b>${escape(title)}</b>`, i === 0 && intro, watch, localized && i === 0 && tag].filter(Boolean).join("\n");
+    return `${head}\n\n<blockquote expandable><b>${label}${part}</b>\n${rows.join("\n")}</blockquote>`;
   });
 }
 

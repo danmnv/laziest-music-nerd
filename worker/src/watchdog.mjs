@@ -1,7 +1,7 @@
 // The hourly Worker cron alerts the owner when GitHub Actions stop completing review checks successfully.
 // Pure helpers; index.js does the requests.
 
-export const SILENT_HOURS = 3; // checks come about once an hour (GitHub drops some scheduled runs); one may take 50 min
+export const SILENT_HOURS = 3; // one check may take 50 min; alert only for a sustained outage
 export const REPEAT_HOURS = 24; // still silent: once a day, not every hour
 
 const hours = (from, to) => (to.getTime() - new Date(from).getTime()) / 36e5;
