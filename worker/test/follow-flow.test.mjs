@@ -1234,6 +1234,92 @@ test("start parameters: only a card's own kinds and safe characters", async () =
   assert.equal(startLink({ BOT_USERNAME: "b" }, "a:YGFqOLufncA"), "https://t.me/b?start=a_YGFqOLufncA");
 });
 
+const YEAR_END = "mTkik_PXGnY";
+async function yearEnd(body, authorised = true) {
+  env.BOT_USERNAME = "lmn_music_bot";
+  return worker.fetch(new Request("https://w/api/year-end", {
+    method: "POST", headers: authorised ? { Authorization: "Bearer a" } : {},
+    body: JSON.stringify({ video_id: YEAR_END, ...body }),
+  }), env, { waitUntil() {} });
+}
+const yearEndList = {
+  title: "Honorable Mentions of 2026", kind: "mentions",
+  items: [{ artist: "Radiohead", album: "Kid A", rank: null },
+    { artist: "Radiohead", album: "Kid A (Other Edition)", rank: null }],
+};
+const yearEndPosts = () => calls.filter((x) => x.chat_id === env.CHANNEL && x.method === "sendMessage");
+
+test("year-end endpoint requires an Actions secret and analysis is claimed only once per window", async () => {
+  assert.equal((await yearEnd({ list: yearEndList }, false)).status, 403);
+  assert.equal((await yearEnd({ list: { ...yearEndList, items: [{ artist: "x", album: "y", rank: 2 }] } })).status, 400);
+  assert.equal((await (await yearEnd({ analyse: true })).json()).status, "analyse");
+  assert.equal((await (await yearEnd({ analyse: true })).json()).status, "waiting");
+  assert.equal(yearEndPosts().length, 0);
+});
+
+test("a year-end post is collapsible, deduplicated and opens both existing and unreviewed cards in the bot", async () => {
+  const outcomes = await Promise.all([yearEnd({ list: yearEndList }), yearEnd({ list: yearEndList })]);
+  assert.ok((await Promise.all(outcomes.map((r) => r.json()))).some((x) => x.status === "posted"));
+  assert.equal((await (await yearEnd({ analyse: true })).json()).status, "already_posted");
+  assert.equal(yearEndPosts().length, 1);
+  const [post] = yearEndPosts();
+  assert.equal(post.parse_mode, "HTML");
+  assert.deepEqual(post.link_preview_options, { is_disabled: true });
+  assert.match(post.text, /^<b>Honorable Mentions of 2026<\/b>\n/);
+  assert.match(post.text, /<blockquote expandable><b>Альбомы<\/b>/);
+  assert.match(post.text, /href="https:\/\/youtu\.be\/mTkik_PXGnY"/);
+  const params = [...post.text.matchAll(/t\.me\/lmn_music_bot\?start=(ye_[A-Za-z0-9_-]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(params, [`ye_${YEAR_END}_1`, `ye_${YEAR_END}_2`]);
+  assert.ok(calls.every((c) => c.method !== "pinChatMessage" && c.method !== "editMessageText"));
+  await say(OWNER, "/start " + params[0]);
+  let dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
+  assert.match(dm.caption || dm.text, /Radiohead — Kid A/);
+  assert.match(dm.caption || dm.text, /10\/10/);
+  await say(OWNER, "/start " + params[1]);
+  dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
+  assert.match(dm.caption || dm.text, /Radiohead — Kid A \(Other Edition\)/);
+  assert.doesNotMatch(dm.caption || dm.text, /10\/10/, "don't substitute the review of a different edition");
+});
+
+test("a long numbered video keeps every position and only retries a definitely rejected part", async () => {
+  const n = 50;
+  const list = { title: "Top 50 Albums of 2026", kind: "best",
+    items: Array.from({ length: n }, (_, i) => ({ artist: "A & B", album: "<" + "🎵".repeat(47) + "> " + i, rank: n - i })) };
+  let rejected;
+  sendToTelegram = (call) => {
+    if (yearEndPosts().length === 2) {
+      rejected = call.text;
+      return Response.json({ ok: false, error_code: 429 });
+    }
+    return Response.json({ ok: true, result: { message_id: 500 + calls.length } });
+  };
+  assert.equal((await (await yearEnd({ list })).json()).status, "rejected");
+  assert.equal(yearEndPosts().length, 2);
+  sendToTelegram = null;
+  assert.equal((await (await yearEnd({})).json()).status, "posted");
+  assert.equal((await (await yearEnd({})).json()).status, "already_posted");
+  const parts = yearEndPosts().map((x) => x.text);
+  assert.equal(parts[2], rejected);
+  assert.equal(parts.filter((x) => x === parts[0]).length, 1);
+  for (const part of parts) {
+    assert.equal((part.match(/<blockquote expandable>/g) || []).length, 1);
+    assert.ok(part.replace(/<[^>]+>/g, "").replace(/&(?:amp|lt|gt);/g, "x").length <= 4096);
+    assert.match(part, /A &amp; B — &lt;/);
+  }
+  const successful = [parts[0], ...parts.slice(2)].join("\n");
+  const places = [...successful.matchAll(/^(\d+)\. <a /gm)].map((m) => Number(m[1]));
+  assert.deepEqual(places, Array.from({ length: n }, (_, i) => n - i));
+  for (const [, param] of successful.matchAll(/\?start=([^"]+)/g)) assert.ok(/^[\w-]{1,64}$/.test(param));
+});
+
+test("ambiguously sent year-end messages are not duplicated on repeat", async () => {
+  sendToTelegram = () => { throw new TypeError("connection reset after request"); };
+  assert.equal((await (await yearEnd({ list: yearEndList })).json()).status, "uncertain");
+  sendToTelegram = null;
+  assert.equal((await (await yearEnd({ list: yearEndList })).json()).status, "uncertain");
+  assert.equal(yearEndPosts().length, 1);
+});
+
 // ---------- «Наверстать» (was «Дослушать») ----------
 
 test("«Наверстать» without marks asks after which album, then lists the newer reviews oldest first", async () => {

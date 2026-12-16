@@ -106,3 +106,15 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: python -c 'from lmn.watch import heartbeat; heartbeat(stage="completed")'
+      - name: Итоговые видео Фантано
+        # Run separately after saving the ordinary reviews. A slow video or disabled Worker must not hold up cards.
+        if: ${{ success() && (inputs.mode || 'run') == 'run' }}
+        timeout-minutes: 12
+        run: python -m lmn.year_end
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.ARCHIVE_GEMINI_API_KEY || secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.5-flash-lite,gemini-3.6-flash
+          QUIET_HOURS: "1-9"
+          QUIET_TZ: Europe/Moscow

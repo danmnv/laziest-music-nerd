@@ -8,7 +8,7 @@ export function startLink(env, open) {
 }
 
 export function openFromStart(text) {
-  // q: a card of «Наверстать»; t: an album's whole tracklist; da: the artist's albums (from the channel's card)
-  const m = /^\/start (a|dz|mb|av|wk|q|t|da)_([A-Za-z0-9_-]{1,60})$/.exec(text);
+  // q: a card of «Наверстать»; t: the tracklist; da: the artist's albums; ye: a release from a year-end video
+  const m = /^\/start (a|dz|mb|av|wk|q|t|da|ye)_([A-Za-z0-9_-]{1,60})$/.exec(text);
   return m ? `${m[1]}:${m[2]}` : null;
 }
