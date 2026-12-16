@@ -13,7 +13,7 @@ import { unpack, plain, artistKey, order, sharedTags } from "./archive.mjs";
 import { wikiCritics, wikiDiscography } from "./wiki.mjs";
 import { DISCOGRAPHY_RETENTION, deferMusicBrainzSlot, musicBrainzCatalog, takeMusicBrainzSlot } from "./mb-discography.mjs";
 import { startLink, openFromStart } from "./links.mjs";
-import { finishYearEnd, yearEndAlbum } from "./year-end.mjs";
+import { finishYearEnd, yearEndAlbum, yearEndReviewMatches } from "./year-end.mjs";
 import { PAGE, OLD_DAYS, QFROM_MINUTES, lastHeard, after, before, nextAfter, laterReviews, daysOld, line as queueLine } from "./queue.mjs";
 import { searchArchive } from "./search.mjs";
 import { genresOf } from "./genres.mjs";
@@ -1307,13 +1307,14 @@ async function sendUnreviewed(env, uid, x, { exact = false } = {}) {
   const [arch, variants] = await Promise.all([archive(env), loadVariants(env.SITE_URL)]);
   const editions = variantsOf(variants, x.artist, x.title);
   if (exact) {
-    // An existing review should open just like it does from the pin. Don't substitute another edition/EP/guest review.
-    const exactTitle = fullName(selfTitled(x.artist, x.title));
-    const matches = arch.filter((a) => !a.track && !a.guest && (x.kind === "EP" ? a.type === "ep" : true) &&
-      fullName(a.artist_name) === fullName(x.artist) && fullName(selfTitled(a.artist_name, a.album)) === exactTitle);
+    let matches = yearEndReviewMatches(arch, x.artist, x.title, x.kind);
+    // A card posted moments ago can reach reviews.json before the compact archive/cache.
+    if (!matches.length) matches = yearEndReviewMatches(await reviews(env).catch(() => []), x.artist, x.title, x.kind);
     if (matches.length === 1) return sendAlbum(env, uid, matches[0], "");
-    return sendCard(env, uid, await unreviewedCard(env, { ...x, liked: await isLiked(env, uid, x.key) }, arch,
-      { sharedTitle: matches.length > 1 || editions.length > 0 }));
+    return sendCard(env, uid, await unreviewedCard(env, { ...x, liked: await isLiked(env, uid, x.key) }, arch, {
+      sharedTitle: matches.length > 1 || editions.length > 0,
+      reviewStatus: matches.length > 1 ? "Несколько совпадений в архиве обзоров" : "Не нашлось точной карточки обзора",
+    }));
   }
   const match = matchVariant(editions, x.title, x.year);
   if (match) return sendVariant(env, uid, match, arch, x);
@@ -1381,7 +1382,7 @@ async function sendCard(env, uid, { text, reply_markup, cover }, signal) {
 }
 
 // The card of an album without Fantano's review. x.fresh: the release date of a just-released album (watchReleases).
-async function unreviewedCard(env, x, arch, { edition, sharedTitle = false } = {}) {
+async function unreviewedCard(env, x, arch, { edition, sharedTitle = false, reviewStatus } = {}) {
   const k = nameKey(x.artist);
   const catalog = edition || (await topAlbum(env.SITE_URL, x.artist, x.title)) || {};
   const top = sharedTitle && (!x.year || variantYear(catalog) !== x.year) ? {} : catalog;
@@ -1403,7 +1404,7 @@ async function unreviewedCard(env, x, arch, { edition, sharedTitle = false } = {
     minutes ? `${minutes} мин` : "",
   ].filter(Boolean).join(" · ");
   // a just-released album: "no reviews yet" only while Wikipedia has no critics either (the owner: not Fantano-centric)
-  const status = x.fresh ? `🆕 Вышел ${ruDate(x.fresh)}${criticsText(rt) ? "" : ", обзоров пока нет"}` : "⚪ Фантано не обозревал";
+  const status = x.fresh ? `🆕 Вышел ${ruDate(x.fresh)}${criticsText(rt) ? "" : ", обзоров пока нет"}` : reviewStatus || "⚪ Фантано не обозревал";
   const head = (x.intro ? x.intro + "\n\n" : "") +
     `<b>${esc(x.artist)} — ${esc(x.title)}</b>${year ? ` (${year})` : ""}\n${status}${facts ? " · " + esc(facts) : ""}${criticsText(rt) ? "\n" + criticsText(rt) : ""}`;
   const q = encodeURIComponent(`${x.artist} ${x.title}`);
