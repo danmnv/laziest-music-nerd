@@ -1258,6 +1258,20 @@ test("year-end endpoint requires an Actions secret and analysis is claimed only 
   assert.equal(yearEndPosts().length, 0);
 });
 
+test("song rankings link to video times, never album cards, and post once", async () => {
+  const list = { title: "Top 2 Worst Songs of 2026", kind: "worst_songs",
+    items: yearEndList.items.map((item, i) => ({ ...item, rank: 2 - i, at: 40 + i * 60 })) };
+  assert.equal((await yearEnd({ list: { ...list, items: [{ ...list.items[1], at: -1 }] } })).status, 400);
+  assert.equal((await (await yearEnd({ list })).json()).status, "posted");
+  assert.equal((await (await yearEnd({ list })).json()).status, "already_posted");
+  assert.equal(yearEndPosts().length, 1);
+  const [{ text }] = yearEndPosts();
+  assert.match(text, /Худшие треки по версии Фантано · 2026/);
+  assert.ok(text.includes(`2. <a href="https://youtu.be/${YEAR_END}?t=40">`));
+  assert.ok(text.includes(`1. <a href="https://youtu.be/${YEAR_END}?t=100">`));
+  assert.doesNotMatch(text, /start=ye_|Альбомы/);
+});
+
 test("a year-end post is collapsible, deduplicated and opens both existing and unreviewed cards in the bot", async () => {
   const outcomes = await Promise.all([yearEnd({ list: yearEndList }), yearEnd({ list: yearEndList })]);
   assert.ok((await Promise.all(outcomes.map((r) => r.json()))).some((x) => x.status === "posted"));
