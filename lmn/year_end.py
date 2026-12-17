@@ -1,4 +1,4 @@
-"""Publish the current List Week's album/EP videos, separately from ordinary reviews."""
+"""Publish the current List Week's album, EP and song videos, separately from ordinary reviews."""
 import json
 import os
 import re
@@ -10,7 +10,7 @@ from .links import album_title_key, self_titled
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MENTIONS = re.compile(r"honou?rable mentions (?:of|for) (20\d{2})", re.I)
 RANKED = re.compile(r"(?:the )?(?:top (?:(\d{1,3}) )?|(\d{1,3}) )?"
-                    r"(?:(best|worst) )?(albums|eps) (?:of|from) (20\d{2})", re.I)
+                    r"(?:(best|worst) )?(albums|eps|songs|tracks|singles) (?:of|from) (20\d{2})", re.I)
 DESCRIPTION_ROW = re.compile(r"(?:(?:#|№)?(\d{1,3})\s*[.)\-–—:]\s*)?(.+?)\s+[-–—]\s+(.+)")
 CHAPTER = re.compile(r"^(?:\d{1,2}:)?\d{1,2}:\d{2}\s+[-–—]?\s*")
 WINDOW = timedelta(days=28)
@@ -42,6 +42,8 @@ def list_spec(title):
         ):
             return None
         kind = "eps" if m[4].lower() == "eps" else ("worst" if (m[3] or "").lower() == "worst" else "best")
+        if m[4].lower() in ("songs", "tracks", "singles"):
+            kind += "_songs"
         return int(m[5]), kind, count
     return None
 
@@ -72,7 +74,8 @@ def _name(raw):
 
 
 def _identity(artist, album):
-    return album_title_key(artist), album_title_key(self_titled(artist, album))
+    # Keep symbol-only names (e.g. Jane Remover's ♡) distinct by exact spelling.
+    return album_title_key(artist) or artist, album_title_key(self_titled(artist, album)) or album
 
 
 def description_items(desc):
@@ -132,7 +135,10 @@ def confirmed_items(answer, spec, known):
             if ranked and stated is not None and place != stated:
                 return None
         places.append(place)
-        checked.append({"artist": ar, "album": al, "rank": place})
+        row = {"artist": ar, "album": al, "rank": place}
+        if kind.endswith("_songs"):
+            row["at"] = at
+        checked.append(row)
     if not known.keys() <= seen:
         return None
     if ranked:
@@ -145,10 +151,15 @@ def confirmed_items(answer, spec, known):
 def analyse(upload, spec, key):
     vid = upload["video_id"]
     known = description_items(upload.get("desc"))
+    prompt = PROMPT
+    if spec[1].endswith("_songs"):
+        prompt += ("\nThis is a SONG ranking. Put the song title in the album field. "
+                   "Use the supplied artist and song labels verbatim, including featured artists, "
+                   "when matching a song. Verify the timestamps for links to each introduction.")
     # Only the public video and the public artist/title labels go to the existing Gemini integration.
     body = {"contents": [{"parts": [
         {"fileData": {"fileUri": f"https://www.youtube.com/watch?v={vid}"}},
-        {"text": PROMPT + "\nPublic description spellings (not rank or order): " +
+        {"text": prompt + "\nPublic description spellings (not rank or order): " +
          json.dumps([(a, b) for a, b, _ in list(known.values())[:MAX_ITEMS]], ensure_ascii=False)},
     ]}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json",
                                "mediaResolution": "MEDIA_RESOLUTION_LOW", "maxOutputTokens": 16384}}
@@ -195,6 +206,8 @@ def run(now=None):
                                                         "kind": spec[1], "items": rows}})
             if status == "posted":
                 print(f"List Week {vid}: пост отправлен")
+            elif status in ("waiting", "already_posted"):
+                print(f"List Week {vid}: {status}")
             elif status in ("uncertain", "rejected"):
                 print(f"::warning::List Week {vid}: Telegram {status}; проверь статус поста")
         except Exception as ex:

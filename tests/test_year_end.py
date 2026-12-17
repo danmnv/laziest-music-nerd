@@ -56,7 +56,11 @@ class YearEndTest(unittest.TestCase):
             "Worst Album Art of 2026": None,
             "Artist: Worst to Best": None,
             "Artist - Best Albums of 2026 ALBUM REVIEW": None,
-            "Top 10 Songs of 2026": None,
+            "Top 10 Worst Songs of 2026": (2026, "worst_songs", 10),
+            "Top 50 Tracks of 2026": (2026, "best_songs", 50),
+            "Top 50 Singles of 2021": (2021, "best_songs", 50),
+            "Top 50 Songs of 2025": (2025, "best_songs", 50),
+            "Top 10 Songs of 2026 So Far": None,
         }.items():
             with self.subTest(title=title):
                 self.assertEqual(ye.list_spec(title), spec)
@@ -80,6 +84,20 @@ class YearEndTest(unittest.TestCase):
         rows = ye.confirmed_items(raw, (2026, "mentions", None), known)
         self.assertEqual([(r["artist"], r["album"]) for r in rows], mock_order)
         self.assertTrue(all(r["rank"] is None for r in rows))
+
+    def test_symbol_only_ep_requires_exact_match(self):
+        known = ye.description_items("Jane Remover - ♡")
+        spec = (2025, "eps", 1)
+        self.assertTrue(ye.confirmed_items(answer([("Jane Remover", "♡")], True), spec, known))
+        self.assertIsNone(ye.confirmed_items(answer([("Jane Remover", "♥")], True), spec, known))
+
+    def test_song_countdown_keeps_video_times_and_featured_artists(self):
+        pairs = [("Z", "Title ft. Guest"), ("A", "Another")]
+        known = ye.description_items("A - Another\nZ - Title ft. Guest\n=====\nOther - Footer")
+        spec = ye.list_spec("Top 2 Worst Songs of 2026")
+        rows = ye.confirmed_items(answer(pairs, True), spec, known)
+        self.assertEqual([(r["album"], r["rank"], r["at"]) for r in rows],
+                         [("Title ft. Guest", 2, 20), ("Another", 1, 62)])
 
     def test_worst_list_keeps_original_countdown_not_alphabetical_description(self):
         known = ye.description_items("\n".join(f"{a} - {b}" for a, b in sorted(WORST)))

@@ -5,7 +5,7 @@ import { selfTitled } from "./deezer.mjs";
 import { fullName } from "./top.mjs";
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
-const KINDS = new Set(["mentions", "best", "worst", "eps"]);
+const KINDS = new Set(["mentions", "best", "worst", "eps", "best_songs", "worst_songs"]);
 const MAX_ITEMS = 100;
 const MESSAGE_LIMIT = 4096;
 const ANALYSIS_RETRY_MS = 6 * 3600_000;
@@ -33,7 +33,11 @@ function validated(value) {
   if (!items.every((x) => x && safeText(x.artist, 500) && safeText(x.album, 500))) return null;
   if (ranked ? !(places.every((r, i) => r === i + 1) || places.every((r, i) => r === places.length - i))
              : places.some((r) => r !== null)) return null;
-  return { layout: 2, title: value.title, kind: value.kind, items: items.map(({ artist, album, rank }) => ({ artist, album, rank })) };
+  const songs = value.kind.endsWith("_songs");
+  if (songs && !items.every(({ at }, i) => Number.isInteger(at) && at >= 0 && at < 14400 &&
+      (!i || at > items[i - 1].at))) return null;
+  return { layout: 2, title: value.title, kind: value.kind,
+    items: items.map(({ artist, album, rank, at }) => ({ artist, album, rank, ...(songs ? { at } : {}) })) };
 }
 
 // A guest review is a real card too. Never match on the title alone, relax an edition,
@@ -52,13 +56,16 @@ function heading(list) {
   const titles = {
     best: "Лучшие альбомы по версии Фантано",
     worst: "Худшие альбомы по версии Фантано",
+    best_songs: "Лучшие треки по версии Фантано",
+    worst_songs: "Худшие треки по версии Фантано",
     eps: "Итоги года Фантано: EP",
   };
   return titles[list.kind] + (year ? ` · ${year}` : "");
 }
 
 export function renderYearEnd(env, id, list) {
-  const label = list.kind === "eps" ? "EP" : "Альбомы";
+  const songs = list.kind.endsWith("_songs");
+  const label = songs ? "Треки" : list.kind === "eps" ? "EP" : "Альбомы";
   // An older manifest can have already-sent pages. Preserve the exact partition
   // on a retry; only newly persisted lists get the Russian layout.
   const localized = list.layout === 2;
@@ -80,7 +87,7 @@ export function renderYearEnd(env, id, list) {
       pages.push([]);
       size = 0;
     }
-    const link = startLink(env, `ye:${id}_${i + 1}`);
+    const link = songs ? `https://youtu.be/${id}?t=${item.at}` : startLink(env, `ye:${id}_${i + 1}`);
     pages.at(-1).push(`${number}<a href="${link}">${escape(title)}</a>`);
     size += n;
   }
@@ -96,6 +103,7 @@ export async function yearEndAlbum(env, payload) {
   if (!m) return null;
   const raw = await get(env, manifestKey(m[1]));
   const list = raw && JSON.parse(raw);
+  if (list?.kind?.endsWith("_songs")) return null;
   const item = list?.items[Number(m[2]) - 1];
   return item ? { ...item, kind: list.kind === "eps" ? "EP" : "" } : null;
 }
