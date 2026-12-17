@@ -99,7 +99,33 @@ def description_items(desc):
     return rows
 
 
-def confirmed_items(answer, spec, known):
+SONG_LINK = re.compile(
+    r"(?:listen:\s*)?https://(?:(?:www\.|music\.)?youtube\.com/watch\?v=|youtu\.be/)"
+    r"([A-Za-z0-9_-]{11})(?:[?&][^\s]*)?", re.I
+)
+
+
+def song_links(desc, video_id):
+    """Only a direct link immediately below a named entry. Ignore reactions and footer links."""
+    lines = [line.strip() for line in (desc or "").splitlines() if line.strip()]
+    links = {}
+    for name, link in zip(lines, lines[1:]):
+        if name.startswith("===="):
+            break
+        rows = description_items(name)
+        if not rows:
+            continue
+        key = next(iter(rows))
+        match = SONG_LINK.fullmatch(link)
+        if not match or key in links or match[1] == video_id:
+            return {}
+        links[key] = match[1]
+    if len(set(links.values())) != len(links) or links.keys() != description_items(desc).keys():
+        return {}
+    return links
+
+
+def confirmed_items(answer, spec, known, links=None):
     """Keep video order and exact source places. Refuse partial or contradictory ranked results."""
     _, kind, count = spec
     ranked = kind != "mentions"
@@ -137,7 +163,9 @@ def confirmed_items(answer, spec, known):
         places.append(place)
         row = {"artist": ar, "album": al, "rank": place}
         if kind.endswith("_songs"):
-            row["at"] = at
+            if not links or key not in links:
+                return None
+            row["song_id"] = links[key]
         checked.append(row)
     if not known.keys() <= seen:
         return None
@@ -155,7 +183,7 @@ def analyse(upload, spec, key):
     if spec[1].endswith("_songs"):
         prompt += ("\nThis is a SONG ranking. Put the song title in the album field. "
                    "Use the supplied artist and song labels verbatim, including featured artists, "
-                   "when matching a song. Verify the timestamps for links to each introduction.")
+                   "when matching a song. Do not supply URLs.")
     # Only the public video and the public artist/title labels go to the existing Gemini integration.
     body = {"contents": [{"parts": [
         {"fileData": {"fileUri": f"https://www.youtube.com/watch?v={vid}"}},
@@ -170,7 +198,8 @@ def analyse(upload, spec, key):
             return None
         parts = candidate["content"]["parts"]
         result = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        return confirmed_items(json.loads(result), spec, known)
+        links = song_links(upload.get("desc"), vid) if spec[1].endswith("_songs") else None
+        return confirmed_items(json.loads(result), spec, known, links)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return None
 
@@ -195,7 +224,17 @@ def run(now=None):
     for upload, spec in candidates(youtube.latest_uploads(), now):
         vid = upload["video_id"]
         try:
-            status = tell({"video_id": vid, "analyse": bool(key) and not used})
+            request = {"video_id": vid, "analyse": bool(key) and not used}
+            if spec[1].endswith("_songs"):
+                desc = upload.get("desc")
+                links = song_links(desc, vid)
+                if not links or (spec[2] and len(links) != spec[2]):
+                    print(f"::warning::List Week {vid}: не удалось сопоставить все ссылки на треки")
+                    continue
+                # The original post stored names and ranks but only linked to timestamps.
+                request["songs"] = [{"artist": a, "album": b, "song_id": links[k]}
+                                    for k, (a, b, _) in description_items(desc).items()]
+            status = tell(request)
             if status == "analyse":
                 used = True
                 rows = analyse(upload, spec, key)
@@ -206,9 +245,9 @@ def run(now=None):
                                                         "kind": spec[1], "items": rows}})
             if status == "posted":
                 print(f"List Week {vid}: пост отправлен")
-            elif status in ("waiting", "already_posted"):
+            elif status in ("waiting", "already_posted", "updated"):
                 print(f"List Week {vid}: {status}")
-            elif status in ("uncertain", "rejected"):
+            elif status in ("uncertain", "rejected", "edit_failed"):
                 print(f"::warning::List Week {vid}: Telegram {status}; проверь статус поста")
         except Exception as ex:
             # No access token/response body in the public Actions log. The old Worker won't send anything.

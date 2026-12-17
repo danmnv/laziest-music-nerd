@@ -1258,18 +1258,38 @@ test("year-end endpoint requires an Actions secret and analysis is claimed only 
   assert.equal(yearEndPosts().length, 0);
 });
 
-test("song rankings link to video times, never album cards, and post once", async () => {
+test("song rankings link to songs, never album cards, and post once", async () => {
   const list = { title: "Top 2 Worst Songs of 2026", kind: "worst_songs",
-    items: yearEndList.items.map((item, i) => ({ ...item, rank: 2 - i, at: 40 + i * 60 })) };
-  assert.equal((await yearEnd({ list: { ...list, items: [{ ...list.items[1], at: -1 }] } })).status, 400);
+    items: yearEndList.items.map((item, i) => ({ ...item, rank: 2 - i, song_id: i ? "bbbbbbbbbbb" : "aaaaaaaaaaa" })) };
+  assert.equal((await yearEnd({ list: { ...list, items: [{ ...list.items[1], song_id: YEAR_END }] } })).status, 400);
   assert.equal((await (await yearEnd({ list })).json()).status, "posted");
   assert.equal((await (await yearEnd({ list })).json()).status, "already_posted");
   assert.equal(yearEndPosts().length, 1);
   const [{ text }] = yearEndPosts();
   assert.match(text, /Худшие треки по версии Фантано · 2026/);
-  assert.ok(text.includes(`2. <a href="https://youtu.be/${YEAR_END}?t=40">`));
-  assert.ok(text.includes(`1. <a href="https://youtu.be/${YEAR_END}?t=100">`));
+  assert.ok(text.includes(`2. <a href="https://www.youtube.com/watch?v=aaaaaaaaaaa">`));
+  assert.ok(text.includes(`1. <a href="https://www.youtube.com/watch?v=bbbbbbbbbbb">`));
   assert.doesNotMatch(text, /start=ye_|Альбомы/);
+});
+
+test("upgrade the saved song post once without reordering or resending", async () => {
+  const saved = { layout: 2, title: "Top 2 Worst Songs of 2026", kind: "worst_songs",
+    items: yearEndList.items.map((item, i) => ({ ...item, rank: 2 - i, at: 40 + i * 60 })) };
+  const insert = db.prepare("INSERT INTO settings (key,value) VALUES (?,?)");
+  insert.run(`year-end:${YEAR_END}:list`, JSON.stringify(saved));
+  const songs = saved.items.map((x, i) => ({ ...x, song_id: i ? "bbbbbbbbbbb" : "aaaaaaaaaaa" })).reverse();
+  assert.equal((await (await yearEnd({ songs })).json()).status, "edit_failed");
+  insert.run(`year-end:${YEAR_END}:post:1`, "712");
+  assert.equal((await (await yearEnd({ songs: [songs[0], songs[0]] })).json()).status, "edit_failed");
+  assert.equal((await (await yearEnd({ songs })).json()).status, "updated");
+  assert.equal((await (await yearEnd({ songs })).json()).status, "already_posted");
+  const edits = calls.filter(x => x.method === "editMessageText");
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0].message_id, 712);
+  assert.equal(edits[0].chat_id, env.CHANNEL);
+  assert.match(edits[0].text, /2[.] .*watch[?]v=aaaaaaaaaaa.*\n1[.] .*watch[?]v=bbbbbbbbbbb/);
+  assert.doesNotMatch(edits[0].text, /[?]t=/);
+  assert.equal(yearEndPosts().length, 0);
 });
 
 test("a year-end post is collapsible, deduplicated and opens both existing and unreviewed cards in the bot", async () => {

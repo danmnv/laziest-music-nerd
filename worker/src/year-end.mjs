@@ -1,4 +1,4 @@
-// One immutable list per video. Save it before sending, so every deep link already works when its post goes out.
+// One ranked list per video. Save it before sending, so every deep link already works when its post goes out.
 // Only the authenticated Actions caller can submit lists. D1 claims, not a cache in the runner, prevent reposts.
 import { startLink } from "./links.mjs";
 import { selfTitled } from "./deezer.mjs";
@@ -24,7 +24,7 @@ async function insert(env, key, value) {
   return x.meta.changes === 1;
 }
 
-function validated(value) {
+function validated(value, id) {
   if (!value || !safeText(value.title, 100) || !KINDS.has(value.kind) ||
       !Array.isArray(value.items) || value.items.length < 1 || value.items.length > MAX_ITEMS) return null;
   const ranked = value.kind !== "mentions";
@@ -34,10 +34,10 @@ function validated(value) {
   if (ranked ? !(places.every((r, i) => r === i + 1) || places.every((r, i) => r === places.length - i))
              : places.some((r) => r !== null)) return null;
   const songs = value.kind.endsWith("_songs");
-  if (songs && !items.every(({ at }, i) => Number.isInteger(at) && at >= 0 && at < 14400 &&
-      (!i || at > items[i - 1].at))) return null;
+  if (songs && (!items.every(({ song_id }) => typeof song_id === "string" && VIDEO_ID.test(song_id) && song_id !== id)
+      || new Set(items.map(x => x.song_id)).size !== items.length)) return null;
   return { layout: 2, title: value.title, kind: value.kind,
-    items: items.map(({ artist, album, rank, at }) => ({ artist, album, rank, ...(songs ? { at } : {}) })) };
+    items: items.map(({ artist, album, rank, song_id }) => ({ artist, album, rank, ...(songs ? { song_id } : {}) })) };
 }
 
 // A guest review is a real card too. Never match on the title alone, relax an edition,
@@ -87,7 +87,7 @@ export function renderYearEnd(env, id, list) {
       pages.push([]);
       size = 0;
     }
-    const link = songs ? `https://youtu.be/${id}?t=${item.at}` : startLink(env, `ye:${id}_${i + 1}`);
+    const link = songs ? `https://www.youtube.com/watch?v=${item.song_id}` : startLink(env, `ye:${id}_${i + 1}`);
     pages.at(-1).push(`${number}<a href="${link}">${escape(title)}</a>`);
     size += n;
   }
@@ -115,7 +115,7 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
     return { error: "year-end channel or bot missing" };
   }
   if (Object.hasOwn(body, "list")) {
-    const list = validated(body.list);
+    const list = validated(body.list, id);
     if (!list) return { error: "invalid year-end list" };
     await insert(env, manifestKey(id), JSON.stringify(list));
   }
@@ -128,7 +128,29 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       .bind(`year-end:${id}:analysis`, String(now), now - ANALYSIS_RETRY_MS).run();
     return { ok: true, status: claim.meta.changes === 1 ? "analyse" : "waiting" };
   }
-  const pages = renderYearEnd(env, id, JSON.parse(raw));
+  const saved = JSON.parse(raw);
+  if (saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id)) {
+    // Upgrade timestamp posts in place. Never send a replacement or use description order.
+    const failed = { ok: true, status: "edit_failed" };
+    if (!Array.isArray(body.songs) || body.songs.length !== saved.items.length) return failed;
+    const items = saved.items.map(item => {
+      const matches = body.songs.filter(s => s?.artist === item.artist && s.album === item.album);
+      return { ...item, song_id: matches.length === 1 ? matches[0].song_id : null };
+    });
+    const upgraded = validated({ ...saved, items }, id);
+    if (!upgraded) return failed;
+    const edits = renderYearEnd(env, id, upgraded);
+    for (const [i, text] of edits.entries()) {
+      const prior = await get(env, `year-end:${id}:post:${i + 1}`);
+      if (!/^[1-9]\d*$/.test(prior || "") || !Number.isSafeInteger(Number(prior))) return failed;
+      const reply = await send(text, Number(prior));
+      if (!reply?.ok && !(reply?.error_code === 400 && /message is not modified/i.test(reply.description))) return failed;
+    }
+    await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
+      .bind(JSON.stringify(upgraded), manifestKey(id), raw).run();
+    return { ok: true, status: "updated" };
+  }
+  const pages = renderYearEnd(env, id, saved);
   let sent = false;
   for (const [i, text] of pages.entries()) {
     const key = `year-end:${id}:post:${i + 1}`;
