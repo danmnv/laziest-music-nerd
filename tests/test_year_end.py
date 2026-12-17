@@ -91,13 +91,16 @@ class YearEndTest(unittest.TestCase):
         self.assertTrue(ye.confirmed_items(answer([("Jane Remover", "♡")], True), spec, known))
         self.assertIsNone(ye.confirmed_items(answer([("Jane Remover", "♥")], True), spec, known))
 
-    def test_song_countdown_keeps_video_times_and_featured_artists(self):
+    def test_song_links_follow_names_not_ranks_or_reactions(self):
         pairs = [("Z", "Title ft. Guest"), ("A", "Another")]
-        known = ye.description_items("A - Another\nZ - Title ft. Guest\n=====\nOther - Footer")
+        desc = ("A - Another\nhttps://youtu.be/aaaaaaaaaaa?si=abc\nReaction: https://youtu.be/ccccccccccc\n"
+                "Z - Title ft. Guest\nhttps://www.youtube.com/watch?v=bbbbbbbbbbb\n=====\nOther - Footer")
         spec = ye.list_spec("Top 2 Worst Songs of 2026")
-        rows = ye.confirmed_items(answer(pairs, True), spec, known)
-        self.assertEqual([(r["album"], r["rank"], r["at"]) for r in rows],
-                         [("Title ft. Guest", 2, 20), ("Another", 1, 62)])
+        rows = ye.confirmed_items(answer(pairs, True), spec, ye.description_items(desc), ye.song_links(desc, ID))
+        self.assertEqual([(r["rank"], r["song_id"]) for r in rows], [(2, "bbbbbbbbbbb"), (1, "aaaaaaaaaaa")])
+        for invalid in ("", "Reaction: https://youtu.be/ccccccccccc", "https://youtu.be/" + ID,
+                        "https://youtu.be/bbbbbbbbbbb", "https://youtu.be.example.org/aaaaaaaaaaa"):
+            self.assertFalse(ye.song_links(desc.replace("https://youtu.be/aaaaaaaaaaa?si=abc", invalid), ID))
 
     def test_worst_list_keeps_original_countdown_not_alphabetical_description(self):
         known = ye.description_items("\n".join(f"{a} - {b}" for a, b in sorted(WORST)))
