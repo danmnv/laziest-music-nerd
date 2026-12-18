@@ -1546,7 +1546,7 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   const savedCovers = full?.covers || [];
   const cover = savedCovers.find((url) => url !== full?.thumb) || al?.cv || saved?.cover || dz?.cover || savedCovers[0];
   const list = full?.tracks?.length ? full.tracks : al?.t?.length ? catalogueTracks(al) : saved?.list?.length ? saved.list : dz?.list || [];
-  const tracks = list.length || dz?.tracks;
+  const tracks = full?.tracks?.length || al?.t?.length || saved?.list?.length || dz?.tracks;
   const minutes = full?.duration_min || al?.min || dz?.minutes;
   // The site resolves the album's year independently of the edition providing the cover and tracks.
   const reviewYear = String(r.published).slice(0, 4);
