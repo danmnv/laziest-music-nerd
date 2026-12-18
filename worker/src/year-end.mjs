@@ -51,7 +51,8 @@ export function yearEndReviewMatches(archive, artist, album, kind) {
 }
 
 function heading(list) {
-  const year = list.title.match(/(?:^|\D)(20\d{2})$/)?.[1];
+  if (list.kind === "special") return list.title;
+  const year = list.title.match(/(?:^|\D)(20\d{2})\b/)?.[1];
   if (list.kind === "mentions") return year ? `Honorable Mentions ${year}` : "Honorable Mentions";
   const titles = {
     best: "Лучшие альбомы по версии Фантано",
@@ -108,6 +109,35 @@ export async function yearEndAlbum(env, payload) {
   return item ? { ...item, kind: list.kind === "eps" ? "EP" : "" } : null;
 }
 
+// Owner-only notices share the authenticated endpoint, never the channel sender.
+export async function warnYearEnd(env, body, notify) {
+  const { video_id: id, warning } = body;
+  if (typeof id !== "string" || !VIDEO_ID.test(id) || !["possible", "delivery"].includes(warning)) {
+    return { error: "invalid year-end warning" };
+  }
+  if (!env.OWNER_ID) return { error: "owner missing" };
+  if (warning === "possible" && /^(?:video:)?[1-9]\d*$/.test(await get(env, `year-end:${id}:post:1`) || "")) {
+    return { ok: true, status: "already_posted" };
+  }
+  const key = `year-end:${id}:warning:${warning}`;
+  if (!await insert(env, key, "sending")) {
+    return { ok: true, status: await get(env, key) === "sent" ? "already_warned" : "uncertain" };
+  }
+  const text = warning === "possible"
+    ? "Возможно, это выпуск List Week. Формат не распознан, бот не публиковал видео. Проверь выпуск."
+    : "List Week. Не удалось подтвердить публикацию или обновление поста. Проверь канал перед повторной отправкой.";
+  const reply = await notify(text + "\nhttps://youtu.be/" + id);
+  if (reply?.ok) {
+    await env.DB.prepare("UPDATE settings SET value='sent' WHERE key=?").bind(key).run();
+    return { ok: true, status: "notified" };
+  }
+  // Retry definite refusals only. A timeout may mean the owner already received the notice.
+  if (reply?.ok === false && [400, 401, 403, 429].includes(reply.error_code)) {
+    await env.DB.prepare("DELETE FROM settings WHERE key=? AND value='sending'").bind(key).run();
+  }
+  return { error: "notification not confirmed" };
+}
+
 export async function finishYearEnd(env, body, send, now = Date.now()) {
   const id = body?.video_id;
   if (typeof id !== "string" || !VIDEO_ID.test(id)) return { error: "bad video id" };
@@ -120,7 +150,11 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
     await insert(env, manifestKey(id), JSON.stringify(list));
   }
   const raw = await get(env, manifestKey(id));
-  if (!raw) {
+  const preview = !raw && body.preview;
+  if (preview && (!safeText(preview.title, 100) || (preview.kind !== "special" && !KINDS.has(preview.kind)))) {
+    return { error: "invalid year-end preview" };
+  }
+  if (!raw && !preview) {
     if (body.analyse !== true) return { ok: true, status: "waiting" };
     // Do not ask the model again every check when a fresh video cannot be read or corroborated yet.
     const claim = await env.DB.prepare("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE " +
@@ -128,8 +162,8 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       .bind(`year-end:${id}:analysis`, String(now), now - ANALYSIS_RETRY_MS).run();
     return { ok: true, status: claim.meta.changes === 1 ? "analyse" : "waiting" };
   }
-  const saved = JSON.parse(raw);
-  if (saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id)) {
+  const saved = raw ? JSON.parse(raw) : preview;
+  if (!preview && saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id)) {
     // Upgrade timestamp posts in place. Never send a replacement or use description order.
     const failed = { ok: true, status: "edit_failed" };
     if (!Array.isArray(body.songs) || body.songs.length !== saved.items.length) return failed;
@@ -150,12 +184,27 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       .bind(JSON.stringify(upgraded), manifestKey(id), raw).run();
     return { ok: true, status: "updated" };
   }
-  const pages = renderYearEnd(env, id, saved);
+  // Reserve the same first page for both formats. Only a confirmed message ID can be upgraded.
+  const pages = preview
+    ? [`<b>${escape(heading(saved))}</b>\n<a href="https://youtu.be/${id}">Смотреть видео</a>\n#ListWeek`]
+    : renderYearEnd(env, id, saved);
   let sent = false;
   for (const [i, text] of pages.entries()) {
     const key = `year-end:${id}:post:${i + 1}`;
     const prior = await get(env, key);
     if (/^[1-9]\d*$/.test(prior || "")) continue;
+    if (i === 0 && /^video:[1-9]\d*$/.test(prior || "")) {
+      if (preview) return { ok: true, status: "video_only" };
+      const messageId = Number(prior.slice(6));
+      const reply = await send(text, messageId);
+      if (!reply?.ok && !(reply?.error_code === 400 && /message is not modified/i.test(reply.description))) {
+        return { ok: true, status: "edit_failed" };
+      }
+      await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
+        .bind(String(messageId), key, prior).run();
+      sent = true;
+      continue;
+    }
     if (prior || !await insert(env, key, "sending")) return { ok: true, status: "uncertain" };
     let response;
     try {
@@ -165,7 +214,9 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       return { ok: true, status: "uncertain" };
     }
     if (response?.ok === true && Number.isInteger(response.result?.message_id) && response.result.message_id > 0) {
-      await env.DB.prepare("UPDATE settings SET value=? WHERE key=?").bind(String(response.result.message_id), key).run();
+      const value = (preview ? "video:" : "") + response.result.message_id;
+      await env.DB.prepare("UPDATE settings SET value=? WHERE key=?").bind(value, key).run();
+      if (preview) return { ok: true, status: "video_posted" };
       sent = true;
     } else if (response?.ok === false && [400, 401, 403, 429].includes(response.error_code)) {
       // A definite rejection is safe to try on the next check. Never rerun analysis or resend successful parts.

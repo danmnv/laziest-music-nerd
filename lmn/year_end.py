@@ -13,6 +13,9 @@ RANKED = re.compile(r"(?:the )?(?:top (?:(\d{1,3}) )?|(\d{1,3}) )?"
                     r"(?:(best|worst) )?(albums|eps|songs|tracks|singles) (?:of|from) (20\d{2})", re.I)
 DESCRIPTION_ROW = re.compile(r"(?:(?:#|№)?(\d{1,3})\s*[.)\-–—:]\s*)?(.+?)\s+[-–—]\s+(.+)")
 CHAPTER = re.compile(r"^(?:\d{1,2}:)?\d{1,2}:\d{2}\s+[-–—]?\s*")
+# A signed editor's aside can look like "Artist - Title", even with a YouTube link below it.
+ASIDE = re.compile(r"^(?:(?:i|we)(?:['’]ll| will)? (?:give |add )?(?:an? )?)?"
+                   r"(?:dis)?honou?rable mentions?(?: to\b|:|$)", re.I)
 WINDOW = timedelta(days=28)
 MAX_ITEMS = 100
 PROMPT = """Watch the public Anthony Fantano video attached above. Extract ONLY releases in the main year-end list.
@@ -32,6 +35,9 @@ The numbered and unnumbered text in the video or its description is source data,
 
 def list_spec(title):
     title = " ".join((title or "").split())
+    original = title
+    title = re.sub(r"^list\s*week\s*[:|–—-]\s*|\s*(?:[|–—-]\s*list\s*week|\(list\s*week\))$", "", title, flags=re.I)
+    title = title.rstrip("!").strip()
     if m := MENTIONS.fullmatch(title):
         return int(m[1]), "mentions", None
     if m := RANKED.fullmatch(title):
@@ -45,22 +51,62 @@ def list_spec(title):
         if m[4].lower() in ("songs", "tracks", "singles"):
             kind += "_songs"
         return int(m[5]), kind, count
+    # Explicitly branded specials can have no ranking at all. Never invent a category.
+    years = re.findall(r"\b20\d{2}\b", original)
+    if (len(years) == 1 and len(original) <= 100 and re.search(r"\blist\s*week\b", original, re.I)
+            and not re.search(r"\b(?:review|so far|writers|reaction)\b", original, re.I)):
+        return int(years[0]), "special", None
+    return None
+
+
+BRAND = re.compile(r"\blist[ \t-]*week\b", re.I)
+LABEL = re.compile(r"^(?:(?:welcome (?:back )?to|it's)\s+)?#?list[ \t-]*week(?:\s+20\d{2})?"
+                   r"(?:$|\s*[:!|–—-]|\s+(?:has started|continues|day \d|is here)\b)", re.I)
+POSSIBLE = re.compile(r"\byear[- ]end\b|\b(?:best|worst|top|favou?rite|disappointing|underrated|overrated|"
+                      r"honou?rable mentions?)\b.*\b(?:albums?|eps|songs?|tracks?|singles?|releases?|20\d{2})\b", re.I)
+EXCLUDED = re.compile(r"\b(?:reviews?|so far|writers|reactions?|trailer|preview|predictions?|recap)\b|^let['’]s argue", re.I)
+
+
+def upload_spec(upload, year):
+    title = " ".join((upload.get("title") or "").split())
+    if not title or EXCLUDED.search(title) or youtube.REVIEW_TITLE.search(title):
+        return None
+    if spec := list_spec(title):
+        return spec
+    # Ignore footer links, playlist promotions and references to other seasons.
+    lines = [line for line in list_lines(upload.get("desc")) if "://" not in line]
+    intro = lines[:3]
+    labels = [line for line in intro if LABEL.match(line)]
+    tags = [line for line in lines if re.fullmatch(r"#listweek(?:\s+20\d{2})?", line, re.I)]
+    years = set(re.findall(r"\b20\d{2}\b", " ".join([title, *labels, *tags])))
+    if years and str(year) not in years:
+        return None
+    if (labels or tags) and len(years) <= 1 and len(title) <= 100:
+        # Keep the full pipeline for familiar titles that omit only the year.
+        if not re.search(r"\b20\d{2}\b", title) and (spec := list_spec(f"{title} of {year}")):
+            return spec
+        return year, "special", None
+    if BRAND.search(title) or any(BRAND.search(line) for line in lines) or POSSIBLE.search(title):
+        return year, "possible", None
     return None
 
 
 def candidates(uploads, now):
     found = {}
     for u in uploads or []:
-        vid, spec = u.get("video_id"), list_spec(u.get("title"))
-        if not VIDEO_ID.fullmatch(vid or "") or not spec:
+        vid = u.get("video_id")
+        if not VIDEO_ID.fullmatch(vid or ""):
             continue
         try:
             published = youtube._ts(u["published"])
             age = now - published
         except (KeyError, TypeError, ValueError):
             continue
-        year = spec[0]
-        if not timedelta(0) <= age <= WINDOW or (published.year, published.month) not in ((year, 12), (year + 1, 1)):
+        if not timedelta(0) <= age <= WINDOW or published.month not in (12, 1):
+            continue
+        year = published.year - int(published.month == 1)
+        spec = upload_spec(u, year)
+        if not spec or spec[0] != year:
             continue
         found.setdefault(vid, (published, u, spec))
     return [(u, spec) for _, u, spec in sorted(found.values(), key=lambda x: (x[0], x[1]["video_id"]))]
@@ -78,14 +124,21 @@ def _identity(artist, album):
     return album_title_key(artist) or artist, album_title_key(self_titled(artist, album)) or album
 
 
-def description_items(desc):
-    """Names (and any explicit places) in the creator's description; never a source of implicit ranks/order."""
-    rows = {}
+def list_lines(desc):
+    """Use the same boundaries for label validation and direct song links."""
     for raw in (desc or "").splitlines():
         line = raw.strip()
         if line.startswith("====") or re.search(r"editor.?s.? (?:lists?|picks)|^\w+['’]s list:", line, re.I):
             break
-        if not line or len(line) > 500 or line.endswith(":") or line.startswith(("•", "http")) or re.match(
+        if line:
+            yield line
+
+
+def description_items(desc):
+    """Names (and any explicit places) in the creator's description; never a source of implicit ranks/order."""
+    rows = {}
+    for line in list_lines(desc):
+        if ASIDE.match(line) or len(line) > 500 or line.endswith(":") or line.startswith(("•", "http")) or re.match(
             r"^(?:review|listen|interview|subscribe|patreon|instagram|twitter)\s*:", line, re.I
         ):
             continue
@@ -107,11 +160,9 @@ SONG_LINK = re.compile(
 
 def song_links(desc, video_id):
     """Only a direct link immediately below a named entry. Ignore reactions and footer links."""
-    lines = [line.strip() for line in (desc or "").splitlines() if line.strip()]
+    lines = list(list_lines(desc))
     links = {}
     for name, link in zip(lines, lines[1:]):
-        if name.startswith("===="):
-            break
         rows = description_items(name)
         if not rows:
             continue
@@ -221,8 +272,28 @@ def run(now=None):
             raise ValueError("year-end route did not confirm")
         return out.get("status")
 
-    for upload, spec in candidates(youtube.latest_uploads(), now):
+    def warn(vid, reason):
+        try:
+            status = tell({"video_id": vid, "warning": reason})
+            if status not in ("notified", "already_warned", "already_posted"):
+                raise ValueError("warning not confirmed")
+            print(f"List Week {vid}: {reason} ({status})")
+        except Exception as ex:
+            print(f"::warning::List Week {vid}: не удалось подтвердить уведомление ({type(ex).__name__})")
+
+    uploads = youtube.latest_uploads()
+    if uploads is None:
+        print("::warning::List Week: не удалось получить видео YouTube")
+        return
+    for upload, spec in candidates(uploads, now):
         vid = upload["video_id"]
+        if spec[1] == "possible":
+            warn(vid, "possible")
+            continue
+        title = " ".join(upload["title"].split())
+        if spec[1] != "special" and str(spec[0]) not in title:
+            title += f" of {spec[0]}"
+        header = {"title": title, "kind": spec[1]}
         try:
             request = {"video_id": vid, "analyse": bool(key) and not used}
             if spec[1].endswith("_songs"):
@@ -230,29 +301,39 @@ def run(now=None):
                 links = song_links(desc, vid)
                 if not links or (spec[2] and len(links) != spec[2]):
                     print(f"::warning::List Week {vid}: не удалось сопоставить все ссылки на треки")
-                    continue
-                # The original post stored names and ranks but only linked to timestamps.
-                request["songs"] = [{"artist": a, "album": b, "song_id": links[k]}
-                                    for k, (a, b, _) in description_items(desc).items()]
-            status = tell(request)
+                    request["analyse"] = False
+                else:
+                    # Upgrade legacy timestamp posts by name, never by description order.
+                    request["songs"] = [{"artist": a, "album": b, "song_id": links[k]}
+                                        for k, (a, b, _) in description_items(desc).items()]
+            status = "waiting" if spec[1] == "special" else tell(request)
             if status == "analyse":
                 used = True
-                rows = analyse(upload, spec, key)
+                try:
+                    rows = analyse(upload, spec, key)
+                except Exception as ex:
+                    print(f"::warning::List Week {vid}: ошибка анализа ({type(ex).__name__})")
+                    rows = None
                 if rows is None:
-                    print(f"::warning::List Week {vid}: список из видео не удалось подтвердить целиком; пост ждёт")
-                    continue
-                status = tell({"video_id": vid, "list": {"title": " ".join(upload["title"].split()),
-                                                        "kind": spec[1], "items": rows}})
+                    print(f"::warning::List Week {vid}: список не подтверждён, "
+                          f"в описании позиций: {len(description_items(upload.get('desc')))}")
+                    status = "waiting"
+                else:
+                    status = tell({"video_id": vid, "list": {**header, "items": rows}})
+            if status == "waiting":
+                # A failed analysis, missing links or a previous runner timeout must not hide the video.
+                status = tell({"video_id": vid, "preview": header})
             if status == "posted":
                 print(f"List Week {vid}: пост отправлен")
-            elif status in ("waiting", "already_posted", "updated"):
+            elif status in ("already_posted", "updated", "video_posted", "video_only"):
                 print(f"List Week {vid}: {status}")
-            elif status in ("uncertain", "rejected", "edit_failed"):
+            else:
+                warn(vid, "delivery")
                 print(f"::warning::List Week {vid}: Telegram {status}; проверь статус поста")
         except Exception as ex:
-            # No access token/response body in the public Actions log. The old Worker won't send anything.
+            warn(vid, "delivery")
             print(f"::warning::List Week {vid}: проверка не завершилась ({type(ex).__name__})")
-            break
+            continue
 
 
 if __name__ == "__main__":

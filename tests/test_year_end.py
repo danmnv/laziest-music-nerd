@@ -61,6 +61,10 @@ class YearEndTest(unittest.TestCase):
             "Top 50 Singles of 2021": (2021, "best_songs", 50),
             "Top 50 Songs of 2025": (2025, "best_songs", 50),
             "Top 10 Songs of 2026 So Far": None,
+            "LIST WEEK: Top 50 Albums of 2027!": (2027, "best", 50),
+            "Top 15 EPs of 2027 (List Week)": (2027, "eps", 15),
+            "List Week 2027 | Special Picks": (2027, "special", None),
+            "List Week 2027 Reaction": None,
         }.items():
             with self.subTest(title=title):
                 self.assertEqual(ye.list_spec(title), spec)
@@ -163,3 +167,73 @@ class YearEndTest(unittest.TestCase):
             with patch.dict("os.environ", {"MODE": mode}), patch.object(ye.watch, "worker") as worker:
                 ye.run(NOW)
                 worker.assert_not_called()
+
+    def test_signed_editor_notes_are_not_extra_albums_or_songs(self):
+        for note, url in [("i'll give a dishonorable mention to another record lol - austen",
+                           "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+                          ("I’ll give a dishonourable mention to another tune — editor",
+                           "https://www.youtube.com/shorts/aaaaaaaaaaa")]:
+            desc = ("B - Song\nhttps://youtu.be/bbbbbbbbbbb\nA - Another\nhttps://youtu.be/ccccccccccc\n"
+                    + note + "\n" + url + "\nEditor's picks:\nD - Extra\nhttps://youtu.be/ddddddddddd")
+            known = ye.description_items(desc)
+            self.assertEqual(len(known), 2)
+            self.assertEqual(len(ye.song_links(desc, ID)), 2)
+            rows = ye.confirmed_items(answer([("A", "Another"), ("B", "Song")], True),
+                                      ye.list_spec("Worst Albums of 2026"), known)
+            self.assertEqual([r["rank"] for r in rows], [2, 1])
+
+    def test_video_only_when_analysis_fails_or_links_are_missing(self):
+        for title, status in [("Worst Albums of 2026", "analyse"), ("Top 10 Worst Songs of 2026", "waiting")]:
+            with (
+                patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
+                patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
+                patch.object(ye.youtube, "latest_uploads", return_value=[dict(UPLOAD, title=title)]),
+                patch.object(ye, "analyse", side_effect=TimeoutError) as ai,
+                patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": status},
+                                                              {"ok": True, "status": "video_posted"}]) as worker,
+            ):
+                ye.run(NOW)
+            self.assertEqual(worker.call_args_list[0].kwargs["json_body"]["analyse"], status == "analyse")
+            self.assertEqual(ai.call_count, int(status == "analyse"))
+            self.assertEqual(worker.call_args.kwargs["json_body"],
+                             {"video_id": ID, "preview": {"title": title, "kind": ye.list_spec(title)[1]}})
+
+    def test_description_labels_respect_season_and_exclusions(self):
+        for title, desc, expected in [
+            ("Odd picks", "LIST WEEK 2026 HAS STARTED!!!", (2026, "special", None)),
+            ("Odd picks", "Welcome to List Week 2026!", (2026, "special", None)),
+            ("Odd picks", "First\nSecond\nThird\n#ListWeek", (2026, "special", None)),
+            ("Top 50 Songs", "List Week: day 3", (2026, "best_songs", 50)),
+            ("Odd picks", "See you next List Week!", (2026, "possible", None)),
+            ("Most Disappointing Releases of 2026", "", (2026, "possible", None)),
+            ("Odd picks", "List Week 2025!", None),
+            ("Odd picks", "List Week: https://example.test", None),
+            ("Odd picks", "Intro\n=====\n#ListWeek", None),
+            ("Best Albums So Far", "#ListWeek", None),
+            ("Band - Album ALBUM REVIEW", "#ListWeek", None),
+            ("List Week 2026 trailer", "#ListWeek", None),
+            ("Ordinary interview", "", None),
+        ]:
+            with self.subTest(title=title, desc=desc):
+                upload = dict(UPLOAD, title=title, desc=desc, published="2027-01-02T03:00:00Z")
+                found = ye.candidates([upload], datetime(2027, 1, 3, tzinfo=timezone.utc))
+                self.assertEqual(found[0][1] if found else None, expected)
+
+    def test_possible_only_warns_and_failed_delivery_has_its_own_warning(self):
+        odd = dict(UPLOAD, title="Odd picks", desc="Maybe part of List Week")
+        special = dict(UPLOAD, title="New category", desc="#ListWeek", video_id="zzzzzzzzzzz")
+        with (
+            patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
+            patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
+            patch.object(ye.youtube, "latest_uploads", return_value=[odd, special]),
+            patch.object(ye, "analyse") as ai,
+            patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": s}
+                         for s in ("notified", "uncertain", "notified")]) as worker,
+        ):
+            ye.run(NOW)
+        ai.assert_not_called()
+        self.assertEqual([call.kwargs["json_body"] for call in worker.call_args_list], [
+            {"video_id": ID, "warning": "possible"},
+            {"video_id": special["video_id"], "preview": {"title": special["title"], "kind": "special"}},
+            {"video_id": special["video_id"], "warning": "delivery"},
+        ])
