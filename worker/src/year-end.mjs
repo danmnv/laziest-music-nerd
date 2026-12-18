@@ -106,7 +106,7 @@ export async function yearEndAlbum(env, payload) {
   const list = raw && JSON.parse(raw);
   if (list?.kind?.endsWith("_songs")) return null;
   const item = list?.items[Number(m[2]) - 1];
-  return item ? { ...item, kind: list.kind === "eps" ? "EP" : "" } : null;
+  return item ? { ...item, videoId: m[1], kind: list.kind === "eps" ? "EP" : "" } : null;
 }
 
 // Owner-only notices share the authenticated endpoint, never the channel sender.

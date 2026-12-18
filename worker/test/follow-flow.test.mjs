@@ -1316,7 +1316,7 @@ test("a year-end post is collapsible, deduplicated and opens both existing and u
   dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
   assert.match(dm.caption || dm.text, /Radiohead — Kid A \(Other Edition\)/);
   assert.doesNotMatch(dm.caption || dm.text, /10\/10/, "don't substitute the review of a different edition");
-  assert.match(dm.caption || dm.text, /Не нашлось точной карточки обзора/);
+  assert.match(dm.caption || dm.text, /В архиве бота нет карточки обзора/);
 });
 
 const ISOBEL = { id: "xuCjUE4uU6Y", video_id: "xuCjUE4uU6Y", artist_name: "Isobel",
@@ -1824,4 +1824,86 @@ test("List Week retries an explicitly refused owner notification", async () => {
   sendToTelegram = null;
   assert.equal((await (await yearEnd({ warning: "possible" })).json()).status, "notified");
   assert.equal(yearEndPosts().length, 0);
+});
+
+test("an existing List Week album link opens a catalog cover, tracklist and playlist without a review", async () => {
+  await yearEnd({ list: { ...yearEndList, items: [{ artist: "Example", album: "Record", rank: null }] } });
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (String(url).startsWith("https://api.deezer.com/search/album")) {
+      return Promise.resolve(Response.json({ data: [
+        { id: 8, title: "Record", artist: { name: "Example" }, record_type: "single" },
+        { id: 7, title: "Record", artist: { name: "Example" }, record_type: "album",
+          cover_xl: "https://cdn/record.jpg", link: "https://www.deezer.com/album/7", nb_tracks: 2 },
+      ] }));
+    }
+    if (String(url) === "https://api.deezer.com/album/7") {
+      return Promise.resolve(Response.json({ release_date: "2026-03-01",
+        tracks: { data: [{ title: "Opening", duration: 123 }, { title: "Closing", duration: 180 }] } }));
+    }
+    return previous(url, options);
+  };
+  await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?yearEndCatalog")).default);
+  const card = calls.find(x => x.method === "sendPhoto" && x.chat_id === OWNER);
+  assert.equal(card.photo, "https://cdn/record.jpg");
+  assert.match(card.caption, /Example — Record/);
+  assert.match(card.caption, /Треклист/);
+  assert.match(card.caption, /Opening 2:03/);
+  assert.match(card.caption, /https:\/\/www.deezer.com\/album\/7/);
+});
+
+test("a List Week album can use Apple artwork and ordered tracks when Deezer has no match", async () => {
+  await yearEnd({ list: { ...yearEndList, items: [{ artist: "Example", album: "Record", rank: null }] } });
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (String(url).startsWith("https://itunes.apple.com/search")) {
+      return Promise.resolve(Response.json({ results: [
+        { collectionId: 7, collectionName: "Record", artistName: "Another & Example",
+          artworkUrl100: "https://cdn/100x100bb.jpg", collectionViewUrl: "https://music.apple.com/us/album/record/7" },
+      ] }));
+    }
+    if (String(url).startsWith("https://itunes.apple.com/lookup")) {
+      return Promise.resolve(Response.json({ results: [
+        { wrapperType: "track", collectionId: 7, trackName: "Second", discNumber: 1, trackNumber: 2 },
+        { wrapperType: "track", collectionId: 7, trackName: "First", discNumber: 1, trackNumber: 1 },
+      ] }));
+    }
+    return previous(url, options);
+  };
+  await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?yearEndApple")).default);
+  const card = calls.find(x => x.method === "sendPhoto" && x.chat_id === OWNER);
+  assert.equal(card.photo, "https://cdn/600x600bb.jpg");
+  assert.match(card.caption, /1\. First\n2\. Second/);
+  assert.match(card.caption, /https:\/\/music.apple.com\/us\/album\/record\/7/);
+});
+
+test("old List Week links use saved catalog data and resolve a review under a different title", async () => {
+  const apple = "https://music.apple.com/us/album/mi7/1889898922";
+  const cover = "https://example.test/cover.jpg";
+  const mia = { id: "69e82c12e551bc316101d90b", artist_name: "M.I.A.", album: "Christian Album",
+    not_good: true, published: "2026-04-24T11:00:00Z", url: "https://theneedledrop.com/album-reviews/m-i-a-s-christian-album-is-not-good/" };
+  archiveRows = [...ARCHIVE, mia];
+  await yearEnd({ list: { title: "Worst Albums of 2026", kind: "worst", items: [
+    { artist: "M.I.A.", album: "M.I.7", rank: 2 },
+    { artist: "Example", album: "Record", rank: 1 },
+  ] } });
+  const starts = [...yearEndPosts()[0].text.matchAll(/\?start=(ye_[A-Za-z0-9_-]+)"/g)].map(x => x[1]);
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url, opts) => String(url).endsWith("list_week_catalog.json")
+    ? Promise.resolve(Response.json({ [YEAR_END]: [
+      { artist: "Example", title: "Record", cover, apple: "https://music.apple.com/us/album/record/1", list: [["First", 121]] },
+      { artist: "M.I.A.", title: "M.I.7", review_id: mia.id, cover, apple, list: [["Prayer", 119]] },
+    ] })) : previous(url, opts);
+  const app = (await import("../src/index.js?year-end-saved-catalog")).default;
+  for (const start of starts) await say(OWNER, "/start " + start, app);
+  const [review, record] = calls.filter(x => x.method === "sendPhoto" && x.chat_id === OWNER);
+  assert.equal(review.photo, cover);
+  assert.match(review.caption, /M\.I\.A\. — M\.I\.7/);
+  assert.match(review.caption, /NOT GOOD/);
+  assert.ok(review.caption.includes(mia.url) && review.caption.includes(apple));
+  assert.match(review.caption, /Prayer 1:59/);
+  assert.equal(record.photo, cover);
+  assert.match(record.caption, /First 2:01/);
+  assert.match(record.caption, /https:\/\/music.apple.com\/us\/album\/record\/1/);
+  assert.equal(yearEndPosts().length, 1);
 });

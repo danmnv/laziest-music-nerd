@@ -923,23 +923,25 @@ function siteLine(env, r) {
 // many albums it has (checked from Actions 2026-11-02: Taylor Swift "The Life of a Showgirl", Angine de Poitrine "Vol.
 // II", Ghost "Skeletá"), so it is only the second try. Fantano's "Self-Titled" is the artist's name there; a review of
 // "Nas & DJ Premier" is an album of "Nas" there, so any credited name counts, the full one first.
-async function deezerHit(artist, album, epOnly = false) {
+async function deezerHit(artist, album, epOnly = false, exact = false) {
   const want = selfTitled(artist, album);
   const names = creditedNames(artist);
   // the title alone last: Deezer finds nothing for "Destroyer Kaputt" but finds it by the title (lmn/links.py find_album)
   for (const q of [`${artist} ${want}`, `artist:"${names[names.length > 1 ? 1 : 0]}" album:"${want}"`, want]) {
     const r = await fetch(`https://api.deezer.com/search/album?q=${encodeURIComponent(q)}&limit=25`);
     const rows = r.ok ? (await r.json()).data || [] : [];
-    const hit = pickAlbum(epOnly ? rows.filter((x) => x.record_type === "ep") : rows, names, want);
+    const eligible = rows.filter((x) => x && (!epOnly || x.record_type === "ep") &&
+      (!exact || (x.record_type !== "single" && fullName(x.title) === fullName(want))));
+    const hit = pickAlbum(eligible, names, want);
     if (hit) return hit;
   }
   return null;
 }
 
 // The Deezer album, checked against the names (deezer.mjs pickAlbum): cover, track count, length and the tracklist.
-async function deezerAlbum(artist, album, epOnly = false) {
+async function deezerAlbum(artist, album, epOnly = false, exact = false) {
   try {
-    const hit = await deezerHit(artist, album, epOnly);
+    const hit = await deezerHit(artist, album, epOnly, exact);
     if (!hit) return null;
     const full = await fetch(`https://api.deezer.com/album/${hit.id}`).then((x) => (x.ok ? x.json() : {})).catch(() => ({}));
     const list = ((full.tracks && full.tracks.data) || []).map((t) => ({ title: t.title, sec: t.duration || null }));
@@ -968,6 +970,38 @@ async function appleAlbum(artist, album) {
     const hit = hits.find((x) => albumTitleKey(x.collectionName) === want) || hits[0];
     return hit ? hit.collectionViewUrl.split("?")[0] : null;
   } catch (e) {
+    return null;
+  }
+}
+
+// Preserve the matching rules for ordinary cards. For List Week, use a second album catalogue
+// when Deezer has no exact result, including the cover and ordered tracklist when available.
+async function yearEndAppleAlbum(artist, album, epOnly) {
+  try {
+    const title = selfTitled(artist, album);
+    const response = await appleSearch(`${artist} ${title}`);
+    if (!response.ok) return null;
+    const { results = [] } = await response.json();
+    const matches = results.filter(x => x.collectionId && x.collectionViewUrl &&
+      creditedNames(x.artistName).some(name => fullName(name) === fullName(artist)) &&
+      !/ - Single$/i.test(x.collectionName || "") &&
+      (!epOnly || / - EP$/i.test(x.collectionName || "")) &&
+      fullName(x.collectionName?.replace(/ - EP$/i, "")) === fullName(title));
+    if (new Set(matches.map(x => x.collectionId)).size !== 1) return null;
+    const hit = matches[0];
+    const details = await fetch(`https://itunes.apple.com/lookup?id=${encodeURIComponent(hit.collectionId)}&entity=song`)
+      .then(r => r.ok ? r.json() : null).catch(() => null);
+    const list = (details?.results || []).filter(t => t.wrapperType === "track" && t.collectionId === hit.collectionId && t.trackName)
+      .sort((a, b) => a.discNumber - b.discNumber || a.trackNumber - b.trackNumber)
+      .map(t => ({ title: t.trackName, sec: t.trackTimeMillis ? Math.round(t.trackTimeMillis / 1000) : null }));
+    return {
+      apple: hit.collectionViewUrl.split("?")[0],
+      cover: hit.artworkUrl100?.replace("100x100bb", "600x600bb"),
+      year: /^\d{4}/.test(hit.releaseDate || "") ? hit.releaseDate.slice(0, 4) : null,
+      tracks: hit.trackCount,
+      list,
+    };
+  } catch {
     return null;
   }
 }
@@ -1300,27 +1334,63 @@ async function sendDeezerAlbum(env, uid, id) {
   });
 }
 
+async function yearEndCatalog(env, videoId, artist, title) {
+  try {
+    const response = await dataFile(env, "list_week_catalog.json", 300);
+    if (!response.ok) return null;
+    const entries = (await response.json())[videoId];
+    if (!Array.isArray(entries)) return null;
+    const matches = entries.filter(row => fullName(row.artist) === fullName(artist) &&
+      fullName(row.title) === fullName(title));
+    if (matches.length !== 1) return null;
+    const { review_id, apple, deezer, cover, year, list } = matches[0];
+    return { reviewId: review_id, apple, deezer, cover, year,
+      list: Array.isArray(list) ? list.map(([title, sec]) => ({ title, sec })) : [] };
+  } catch {
+    return null;
+  }
+}
+
 async function sendYearEndAlbum(env, uid, id) {
   const row = await yearEndAlbum(env, id);
   if (!row) return tg(env, "sendMessage", { chat_id: uid, text: "Не нашёл этот альбом из итогов года." });
-  const { artist, album: title, kind } = row;
+  const { artist, album: title, kind, videoId } = row;
   const identity = JSON.stringify([fullName(artist), fullName(title), ""]);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
   const key = "wk" + Array.from(digest.slice(0, 12), (b) => b.toString(16).padStart(2, "0")).join("");
-  return sendUnreviewed(env, uid, { artist, title, kind, key }, { exact: true });
+  return sendUnreviewed(env, uid, { artist, title, kind, key }, { exact: true, videoId });
 }
 
-async function sendUnreviewed(env, uid, x, { exact = false } = {}) {
-  const [arch, variants] = await Promise.all([archive(env), loadVariants(env.SITE_URL)]);
+async function sendUnreviewed(env, uid, x, { exact = false, videoId } = {}) {
+  const [arch, variants, saved] = await Promise.all([
+    archive(env), loadVariants(env.SITE_URL), videoId ? yearEndCatalog(env, videoId, x.artist, x.title) : null,
+  ]);
   const editions = variantsOf(variants, x.artist, x.title);
   if (exact) {
     let matches = yearEndReviewMatches(arch, x.artist, x.title, x.kind);
     // A card posted moments ago can reach reviews.json before the compact archive/cache.
     if (!matches.length) matches = yearEndReviewMatches(await reviews(env).catch(() => []), x.artist, x.title, x.kind);
-    if (matches.length === 1) return sendAlbum(env, uid, matches[0], "");
-    return sendCard(env, uid, await unreviewedCard(env, { ...x, liked: await isLiked(env, uid, x.key) }, arch, {
-      sharedTitle: matches.length > 1 || editions.length > 0,
-      reviewStatus: matches.length > 1 ? "Несколько совпадений в архиве обзоров" : "Не нашлось точной карточки обзора",
+    const linked = saved?.reviewId && arch.find(a => a.id === saved.reviewId &&
+      fullName(a.artist_name) === fullName(x.artist) && !a.track && !a.non_review && !a.dup_of &&
+      (x.kind !== "EP" || a.type === "ep"));
+    const review = linked || (matches.length === 1 ? matches[0] : null);
+    if (review) return sendAlbum(env, uid, review, "", { catalog: saved, title: x.title });
+    if (saved) {
+      return sendCard(env, uid, await unreviewedCard(env, {
+        ...x, ...saved, tracks: saved.list.length, liked: await isLiked(env, uid, x.key),
+      }, arch, { sharedTitle: editions.length > 0, reviewStatus: "В архиве бота нет карточки обзора" }));
+    }
+    const sharedTitle = editions.length > 0;
+    const edition = matchVariant(editions, x.title, x.year);
+    if (edition && matches.length === 0) return sendVariant(env, uid, edition, arch, x);
+    const dz = sharedTitle ? null : await deezerAlbum(x.artist, x.title, x.kind === "EP", true);
+    const catalog = dz ? { ...dz, deezer: dz.link }
+      : sharedTitle ? null : await yearEndAppleAlbum(x.artist, x.title, x.kind === "EP");
+    return sendCard(env, uid, await unreviewedCard(env, {
+      ...x, ...catalog, year: catalog?.year || x.year, liked: await isLiked(env, uid, x.key),
+    }, arch, {
+      sharedTitle,
+      reviewStatus: matches.length > 1 ? "Несколько совпадений в архиве обзоров" : "В архиве бота нет карточки обзора",
     }));
   }
   const match = matchVariant(editions, x.title, x.year);
@@ -1395,11 +1465,11 @@ async function unreviewedCard(env, x, arch, { edition, sharedTitle = false, revi
   const top = sharedTitle && (!x.year || variantYear(catalog) !== x.year) ? {} : catalog;
   // Generic external lookups can return another release with the same title.
   const [wiki, live] = edition || sharedTitle ? [] :
-    await Promise.all([wikiCritics(x.artist, untitled(x.title)), top.am ? null : appleAlbum(x.artist, x.title)]);
-  const apple = top.am || live;
+    await Promise.all([wikiCritics(x.artist, untitled(x.title)), top.am || x.apple ? null : appleAlbum(x.artist, x.title)]);
+  const apple = top.am || x.apple || live;
   // Wikipedia's critics first (with the charts); the table's where Wikipedia has none
   const rt = wiki && wiki.crit && wiki.crit.length ? wiki : (topCritics(top).length ? { ...(wiki || {}), crit: topCritics(top) } : wiki);
-  const list = (top.tr || []).map(([title, sec]) => ({ title, sec: sec || null }));
+  const list = top.tr?.length ? top.tr.map(([title, sec]) => ({ title, sec: sec || null })) : x.list || [];
   const tracks = x.tracks || list.length;
   const minutes = x.minutes || (list.length && list.every((t) => t.sec) ? Math.round(list.reduce((n, t) => n + t.sec, 0) / 60) : null);
   const year = edition?.d || x.year || variantYear(top);
@@ -1418,6 +1488,7 @@ async function unreviewedCard(env, x, arch, { edition, sharedTitle = false, revi
   const known = arch.find((a) => k ? artistKey(a) === k : fullName(a.artist_name) === fullName(x.artist));
   const linkLine = linkItems([
     ...listenLinks(q, null, apple, bandcampLink({ bandcamp: top.bc }, x.artist, x.title), top.sc),
+    ...(x.deezer ? [["Deezer", x.deezer]] : []),
     ["AOTY", edition?.p ? `https://www.albumoftheyear.org${edition.p}` : `https://www.albumoftheyear.org/search/?q=${q}`],
   ]);
   // the tracklist as on a review's card; what doesn't fit a photo's caption is cut («… ещё N», no link: no review id)
@@ -1465,16 +1536,17 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   // the album as checked from Actions (data/albums.json via the site's rt/<id>.json: Deezer, else the Cover Art Archive
   // and the music-database table); Deezer's live search only without it: it once found KNEECAP's single «FENIAN» (owner, 2026-11-08)
   const al = rt && rt.al;
+  const saved = opts.catalog;
   // a card the bot posted: what Actions found, never a live search (it found a 2-track single for Wolves in the Throne
   // Room «Estuary», 2026-11-10; lmn/links.py fits leaves such a single out); al.miss: Actions found no album either
-  const dz = full || al ? null : await deezerAlbum(r.artist_name, r.album);
+  const dz = full || al || saved ? null : await deezerAlbum(r.artist_name, r.album);
   // a card the bot posted has it (lmn/links.py), an archive album from Actions (lmn/apple.py, in rt); the live search
   // last: Apple often refuses the Worker (429, its address is shared with other Cloudflare sites)
-  const apple = links.apple || rt?.apple || await appleAlbum(r.artist_name, r.album);
+  const apple = links.apple || rt?.apple || saved?.apple || (!saved?.deezer && await appleAlbum(r.artist_name, r.album));
   const savedCovers = full?.covers || [];
-  const cover = savedCovers.find((url) => url !== full?.thumb) || al?.cv || dz?.cover || savedCovers[0];
-  const list = full?.tracks?.length ? full.tracks : al?.t?.length ? catalogueTracks(al) : dz?.list || [];
-  const tracks = full?.tracks?.length || al?.t?.length || dz?.tracks;
+  const cover = savedCovers.find((url) => url !== full?.thumb) || al?.cv || saved?.cover || dz?.cover || savedCovers[0];
+  const list = full?.tracks?.length ? full.tracks : al?.t?.length ? catalogueTracks(al) : saved?.list?.length ? saved.list : dz?.list || [];
+  const tracks = full?.tracks?.length || al?.t?.length || saved?.list?.length || dz?.tracks;
   const minutes = full?.duration_min || al?.min || dz?.minutes;
   // The site resolves the album's year independently of the edition providing the cover and tracks.
   const reviewYear = String(r.published).slice(0, 4);
@@ -1482,7 +1554,7 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   const ofArtist = (await archive(env)).filter((x) => artistKey(x) === rk)
     .sort((x, y) => order(String(x.published), String(y.published)));
   const nth = ofArtist.findIndex((x) => x.id === r.id) + 1;
-  const year = rt?.release_year || full?.year || null;
+  const year = rt?.release_year || full?.year || saved?.year || null;
   const episodeEntry = r.id.startsWith(DECADE_PREFIX);
   const episodeUrl = rt?.series?.url || (episodeEntry ? r.url : null);
   let score = badge(r);
@@ -1520,14 +1592,15 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   const other = first || redo;
   const againWords = other ? `${first ? "Первый обзор" : "Позже переоценил"} (${other.y})` : "";
   const again = other ? `\n🔁 ${rt && rt.again_vid ? `<a href="https://youtu.be/${esc(rt.again_vid)}">${againWords}</a>` : againWords}: ${badge(other)}` : "";
-  const title = selfTitled(r.artist_name, r.album);
+  const title = selfTitled(r.artist_name, opts.title || r.album);
   const head = (intro ? intro + "\n\n" : "") + `<b>${esc(r.artist_name)} — ${esc(title)}</b>${year ? ` (${year})` : ""}\n${score}${facts ? " · " + esc(facts) : ""}${again}`;
-  const q = encodeURIComponent(`${r.artist_name} ${r.album}`);
+  const q = encodeURIComponent(`${r.artist_name} ${opts.title || r.album}`);
   const vid = r.video_id || (rt && rt.video_id); // most archive reviews have it only in rt (lmn/notes.py: the video's page)
   const linkLine = linkItems([
     ...(episodeEntry ? [] : [vid ? ["Видеообзор", `https://youtu.be/${vid}`] : ["Обзор", r.url]]),
     // no «Все платформы» (album.link) in the bot: the owner didn't like how it reads or what it opens (2026-11-02); the site keeps it
     ...listenLinks(q, links.youtube_album, apple, bandcampLink(links, r.artist_name, r.album, rt && rt.bc), rt && rt.sc),
+    ...(saved?.deezer ? [["Deezer", saved.deezer]] : []),
     ["AOTY", `https://www.albumoftheyear.org/search/?q=${q}`],
     // no «любимые треки на сайте» (owner, 2026-11-02: services instead); the site keeps the player
   ]) + siteLine(env, r);
