@@ -206,6 +206,7 @@ class YearEndTest(unittest.TestCase):
             ("Top 50 Songs", "List Week: day 3", (2026, "best_songs", 50)),
             ("Odd picks", "See you next List Week!", (2026, "possible", None)),
             ("Most Disappointing Releases of 2026", "", (2026, "possible", None)),
+            ("UNDERRATED ALBUMS", "#music #underrated", None),
             ("Odd picks", "List Week 2025!", None),
             ("Odd picks", "List Week: https://example.test", None),
             ("Odd picks", "Intro\n=====\n#ListWeek", None),

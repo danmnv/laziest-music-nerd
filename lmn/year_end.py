@@ -86,7 +86,7 @@ def upload_spec(upload, year):
         if not re.search(r"\b20\d{2}\b", title) and (spec := list_spec(f"{title} of {year}")):
             return spec
         return year, "special", None
-    if BRAND.search(title) or any(BRAND.search(line) for line in lines) or POSSIBLE.search(title):
+    if BRAND.search(title) or any(BRAND.search(line) for line in lines) or (str(year) in title and POSSIBLE.search(title)):
         return year, "possible", None
     return None
 
