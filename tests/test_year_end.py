@@ -61,6 +61,10 @@ class YearEndTest(unittest.TestCase):
             "Top 50 Singles of 2021": (2021, "best_songs", 50),
             "Top 50 Songs of 2025": (2025, "best_songs", 50),
             "Top 10 Songs of 2026 So Far": None,
+            "LIST WEEK: Top 50 Albums of 2027!": (2027, "best", 50),
+            "Top 15 EPs of 2027 (List Week)": (2027, "eps", 15),
+            "List Week 2027 | Special Picks": (2027, "special", None),
+            "List Week 2027 Reaction": None,
         }.items():
             with self.subTest(title=title):
                 self.assertEqual(ye.list_spec(title), spec)
@@ -163,3 +167,33 @@ class YearEndTest(unittest.TestCase):
             with patch.dict("os.environ", {"MODE": mode}), patch.object(ye.watch, "worker") as worker:
                 ye.run(NOW)
                 worker.assert_not_called()
+
+    def test_signed_editor_notes_are_not_extra_albums_or_songs(self):
+        for note, url in [("i'll give a dishonorable mention to another record lol - austen",
+                           "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+                          ("I’ll give a dishonourable mention to another tune — editor",
+                           "https://www.youtube.com/shorts/aaaaaaaaaaa")]:
+            desc = ("B - Song\nhttps://youtu.be/bbbbbbbbbbb\nA - Another\nhttps://youtu.be/ccccccccccc\n"
+                    + note + "\n" + url + "\nEditor's picks:\nD - Extra\nhttps://youtu.be/ddddddddddd")
+            known = ye.description_items(desc)
+            self.assertEqual(len(known), 2)
+            self.assertEqual(len(ye.song_links(desc, ID)), 2)
+            rows = ye.confirmed_items(answer([("A", "Another"), ("B", "Song")], True),
+                                      ye.list_spec("Worst Albums of 2026"), known)
+            self.assertEqual([r["rank"] for r in rows], [2, 1])
+
+    def test_video_only_when_analysis_fails_or_links_are_missing(self):
+        for title, status in [("Worst Albums of 2026", "analyse"), ("Top 10 Worst Songs of 2026", "waiting")]:
+            with (
+                patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
+                patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
+                patch.object(ye.youtube, "latest_uploads", return_value=[dict(UPLOAD, title=title)]),
+                patch.object(ye, "analyse", side_effect=TimeoutError) as ai,
+                patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": status},
+                                                              {"ok": True, "status": "video_posted"}]) as worker,
+            ):
+                ye.run(NOW)
+            self.assertEqual(worker.call_args_list[0].kwargs["json_body"]["analyse"], status == "analyse")
+            self.assertEqual(ai.call_count, int(status == "analyse"))
+            self.assertEqual(worker.call_args.kwargs["json_body"],
+                             {"video_id": ID, "preview": {"title": title, "kind": ye.list_spec(title)[1]}})

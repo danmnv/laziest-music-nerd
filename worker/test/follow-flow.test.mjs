@@ -104,7 +104,7 @@ beforeEach(() => {
     if (String(url).startsWith("https://api.telegram.org/")) {
       const call = { method: String(url).split("/").pop(), ...JSON.parse(opts.body) };
       calls.push(call);
-      if (sendToTelegram && ["sendPhoto", "sendMessage"].includes(call.method)) return sendToTelegram(call, opts.signal);
+      if (sendToTelegram && ["sendPhoto", "sendMessage", "editMessageText"].includes(call.method)) return sendToTelegram(call, opts.signal);
       if (String(url).endsWith("/getChat")) return new Response(JSON.stringify({ ok: true, result: pinnedNow ? { pinned_message: { message_id: pinnedNow } } : {} }));
       return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + calls.length } }));
     }
@@ -1761,4 +1761,42 @@ test("same-title catalog albums have separate cards and reopen by ID from saved 
   calls = [];
   await say(OWNER, "/later");
   assert.equal(calls.find((c) => c.method === "sendMessage").reply_markup.inline_keyboard[0][0].callback_data, "av:1018");
+});
+
+test("List Week sends the video once and edits that post when the full ranking arrives", async () => {
+  const preview = { title: "Worst Albums of 2026", kind: "worst" };
+  const status = async body => (await (await yearEnd(body)).json()).status;
+  assert.equal(await status({ preview }), "video_posted");
+  assert.equal(await status({ preview }), "video_only");
+  const [post] = yearEndPosts();
+  assert.match(post.text, /Худшие альбомы по версии Фантано · 2026/);
+  assert.ok(post.text.includes("https://youtu.be/" + YEAR_END));
+  assert.doesNotMatch(post.text, /blockquote/);
+  assert.equal(await status({ analyse: true }), "analyse");
+  const list = { ...preview, items: yearEndList.items.map((x, i) => ({ ...x, rank: 2 - i })) };
+  sendToTelegram = () => Response.json({ ok: false, error_code: 429 });
+  assert.equal(await status({ list }), "edit_failed");
+  sendToTelegram = null;
+  assert.equal(await status({}), "posted");
+  assert.equal(await status({ preview }), "already_posted");
+  assert.equal(yearEndPosts().length, 1);
+  const edits = calls.filter(x => x.method === "editMessageText");
+  assert.equal(edits.length, 2);
+  assert.ok(edits.every(x => x.message_id === 501 && x.text.includes("<blockquote expandable>")));
+});
+
+test("an uncertain List Week preview cannot trigger a duplicate full post", async () => {
+  sendToTelegram = () => { throw new TypeError("timeout"); };
+  const preview = { title: yearEndList.title, kind: yearEndList.kind };
+  assert.equal((await (await yearEnd({ preview })).json()).status, "uncertain");
+  sendToTelegram = null;
+  assert.equal((await (await yearEnd({ list: yearEndList })).json()).status, "uncertain");
+  assert.equal(yearEndPosts().length, 1);
+});
+
+test("explicit List Week specials use the escaped original title without an invented ranking", async () => {
+  const preview = { title: "List Week 2027 | A & B <special>", kind: "special" };
+  assert.equal((await (await yearEnd({ preview })).json()).status, "video_posted");
+  assert.match(yearEndPosts()[0].text, /A &amp; B &lt;special&gt;/);
+  assert.equal((await yearEnd({ list: { ...yearEndList, ...preview } })).status, 400);
 });
