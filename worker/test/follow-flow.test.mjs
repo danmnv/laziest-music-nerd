@@ -1800,3 +1800,28 @@ test("explicit List Week specials use the escaped original title without an inve
   assert.match(yearEndPosts()[0].text, /A &amp; B &lt;special&gt;/);
   assert.equal((await yearEnd({ list: { ...yearEndList, ...preview } })).status, 400);
 });
+
+test("List Week warnings go only to the owner, once per reason, and never block publication", async () => {
+  const warning = { warning: "possible" };
+  assert.equal((await yearEnd(warning, false)).status, 403);
+  assert.equal((await yearEnd({ warning: "other" })).status, 400);
+  assert.equal((await yearEnd({ ...warning, video_id: "bad" })).status, 400);
+  await Promise.all([yearEnd(warning), yearEnd(warning)]);
+  assert.equal((await (await yearEnd(warning)).json()).status, "already_warned");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].chat_id, OWNER);
+  assert.ok(calls[0].text.includes("https://youtu.be/" + YEAR_END));
+  assert.equal((await (await yearEnd({ list: yearEndList })).json()).status, "posted");
+  assert.equal((await (await yearEnd(warning)).json()).status, "already_posted");
+  assert.equal((await (await yearEnd({ warning: "delivery" })).json()).status, "notified");
+  assert.equal(yearEndPosts().length, 1);
+  assert.equal(calls.filter(x => x.chat_id === OWNER).length, 2);
+});
+
+test("List Week retries an explicitly refused owner notification", async () => {
+  sendToTelegram = () => Response.json({ ok: false, error_code: 429 });
+  assert.equal((await yearEnd({ warning: "possible" })).status, 400);
+  sendToTelegram = null;
+  assert.equal((await (await yearEnd({ warning: "possible" })).json()).status, "notified");
+  assert.equal(yearEndPosts().length, 0);
+});

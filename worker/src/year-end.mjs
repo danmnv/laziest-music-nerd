@@ -109,6 +109,35 @@ export async function yearEndAlbum(env, payload) {
   return item ? { ...item, kind: list.kind === "eps" ? "EP" : "" } : null;
 }
 
+// Owner-only notices share the authenticated endpoint, never the channel sender.
+export async function warnYearEnd(env, body, notify) {
+  const { video_id: id, warning } = body;
+  if (typeof id !== "string" || !VIDEO_ID.test(id) || !["possible", "delivery"].includes(warning)) {
+    return { error: "invalid year-end warning" };
+  }
+  if (!env.OWNER_ID) return { error: "owner missing" };
+  if (warning === "possible" && /^(?:video:)?[1-9]\d*$/.test(await get(env, `year-end:${id}:post:1`) || "")) {
+    return { ok: true, status: "already_posted" };
+  }
+  const key = `year-end:${id}:warning:${warning}`;
+  if (!await insert(env, key, "sending")) {
+    return { ok: true, status: await get(env, key) === "sent" ? "already_warned" : "uncertain" };
+  }
+  const text = warning === "possible"
+    ? "Возможно, это выпуск List Week. Формат не распознан, бот не публиковал видео. Проверь выпуск."
+    : "List Week. Не удалось подтвердить публикацию или обновление поста. Проверь канал перед повторной отправкой.";
+  const reply = await notify(text + "\nhttps://youtu.be/" + id);
+  if (reply?.ok) {
+    await env.DB.prepare("UPDATE settings SET value='sent' WHERE key=?").bind(key).run();
+    return { ok: true, status: "notified" };
+  }
+  // Retry definite refusals only. A timeout may mean the owner already received the notice.
+  if (reply?.ok === false && [400, 401, 403, 429].includes(reply.error_code)) {
+    await env.DB.prepare("DELETE FROM settings WHERE key=? AND value='sending'").bind(key).run();
+  }
+  return { error: "notification not confirmed" };
+}
+
 export async function finishYearEnd(env, body, send, now = Date.now()) {
   const id = body?.video_id;
   if (typeof id !== "string" || !VIDEO_ID.test(id)) return { error: "bad video id" };

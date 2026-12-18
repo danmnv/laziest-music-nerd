@@ -13,7 +13,7 @@ import { unpack, plain, artistKey, order, sharedTags } from "./archive.mjs";
 import { wikiCritics, wikiDiscography } from "./wiki.mjs";
 import { DISCOGRAPHY_RETENTION, deferMusicBrainzSlot, musicBrainzCatalog, takeMusicBrainzSlot } from "./mb-discography.mjs";
 import { startLink, openFromStart } from "./links.mjs";
-import { finishYearEnd, yearEndAlbum, yearEndReviewMatches } from "./year-end.mjs";
+import { finishYearEnd, warnYearEnd, yearEndAlbum, yearEndReviewMatches } from "./year-end.mjs";
 import { PAGE, OLD_DAYS, QFROM_MINUTES, lastHeard, after, before, nextAfter, laterReviews, daysOld, line as queueLine } from "./queue.mjs";
 import { searchArchive } from "./search.mjs";
 import { genresOf } from "./genres.mjs";
@@ -167,6 +167,10 @@ export default {
           return new Response("forbidden", { status: 403 });
         }
         const body = await req.json().catch(() => null);
+        if (body && Object.hasOwn(body, "warning")) {
+          const result = await warnYearEnd(env, body, text => tellOwner(env, text));
+          return json(result, result.ok ? 200 : 400);
+        }
         const result = await finishYearEnd(env, body, (text, messageId) => tg(env, messageId ? "editMessageText" : "sendMessage", {
           ...(messageId ? { message_id: messageId } : {}),
           chat_id: env.CHANNEL, text, parse_mode: "HTML", link_preview_options: { is_disabled: true },
