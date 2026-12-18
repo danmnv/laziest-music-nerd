@@ -1876,3 +1876,34 @@ test("a List Week album can use Apple artwork and ordered tracks when Deezer has
   assert.match(card.caption, /1\. First\n2\. Second/);
   assert.match(card.caption, /https:\/\/music.apple.com\/us\/album\/record\/7/);
 });
+
+test("old List Week links use saved catalog data and resolve a review under a different title", async () => {
+  const apple = "https://music.apple.com/us/album/mi7/1889898922";
+  const cover = "https://example.test/cover.jpg";
+  const mia = { id: "69e82c12e551bc316101d90b", artist_name: "M.I.A.", album: "Christian Album",
+    not_good: true, published: "2026-04-24T11:00:00Z", url: "https://theneedledrop.com/album-reviews/m-i-a-s-christian-album-is-not-good/" };
+  archiveRows = [...ARCHIVE, mia];
+  await yearEnd({ list: { title: "Worst Albums of 2026", kind: "worst", items: [
+    { artist: "M.I.A.", album: "M.I.7", rank: 2 },
+    { artist: "Example", album: "Record", rank: 1 },
+  ] } });
+  const starts = [...yearEndPosts()[0].text.matchAll(/\?start=(ye_[A-Za-z0-9_-]+)"/g)].map(x => x[1]);
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url, opts) => String(url).endsWith("list_week_catalog.json")
+    ? Promise.resolve(Response.json({ [YEAR_END]: [
+      { artist: "Example", title: "Record", cover, apple: "https://music.apple.com/us/album/record/1", list: [["First", 121]] },
+      { artist: "M.I.A.", title: "M.I.7", review_id: mia.id, cover, apple, list: [["Prayer", 119]] },
+    ] })) : previous(url, opts);
+  const app = (await import("../src/index.js?year-end-saved-catalog")).default;
+  for (const start of starts) await say(OWNER, "/start " + start, app);
+  const [review, record] = calls.filter(x => x.method === "sendPhoto" && x.chat_id === OWNER);
+  assert.equal(review.photo, cover);
+  assert.match(review.caption, /M\.I\.A\. — M\.I\.7/);
+  assert.match(review.caption, /NOT GOOD/);
+  assert.ok(review.caption.includes(mia.url) && review.caption.includes(apple));
+  assert.match(review.caption, /Prayer 1:59/);
+  assert.equal(record.photo, cover);
+  assert.match(record.caption, /First 2:01/);
+  assert.match(record.caption, /https:\/\/music.apple.com\/us\/album\/record\/1/);
+  assert.equal(yearEndPosts().length, 1);
+});
