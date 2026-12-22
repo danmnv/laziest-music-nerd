@@ -13,7 +13,7 @@ import { unpack, plain, artistKey, order, sharedTags } from "./archive.mjs";
 import { wikiCritics, wikiDiscography } from "./wiki.mjs";
 import { DISCOGRAPHY_RETENTION, deferMusicBrainzSlot, musicBrainzCatalog, takeMusicBrainzSlot } from "./mb-discography.mjs";
 import { startLink, openFromStart } from "./links.mjs";
-import { finishYearEnd, warnYearEnd, yearEndAlbum, yearEndReviewMatches } from "./year-end.mjs";
+import { approveYearEnd, reviewYearEnd, finishYearEnd, warnYearEnd, yearEndAlbum, yearEndReviewMatches } from "./year-end.mjs";
 import { PAGE, OLD_DAYS, QFROM_MINUTES, lastHeard, after, before, nextAfter, laterReviews, daysOld, line as queueLine } from "./queue.mjs";
 import { searchArchive } from "./search.mjs";
 import { genresOf } from "./genres.mjs";
@@ -169,6 +169,13 @@ export default {
         const body = await req.json().catch(() => null);
         if (body && Object.hasOwn(body, "warning")) {
           const result = await warnYearEnd(env, body, text => tellOwner(env, text));
+          return json(result, result.ok ? 200 : 400);
+        }
+        if (body?.review) {
+          const result = await reviewYearEnd(env, body, (text, button) => tg(env, "sendMessage", {
+            chat_id: Number(env.OWNER_ID), text, link_preview_options: { is_disabled: true },
+            ...(button ? { reply_markup: { inline_keyboard: [[{ text: "Подтвердить публикацию", callback_data: button }]] } } : {}),
+          }));
           return json(result, result.ok ? 200 : 400);
         }
         const result = await finishYearEnd(env, body, (text, messageId) => tg(env, messageId ? "editMessageText" : "sendMessage", {
@@ -428,6 +435,12 @@ async function onCallback(q, env, applied) {
     answered = true;
     await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: answer });
   };
+  if (parts[0] === "yeapprove") {
+    answer = isOwner(env, uid) && await approveYearEnd(env, parts[1])
+      ? "Подтверждено. Бот обработает список при следующей проверке."
+      : "Подтверждение недоступно или список уже сохранён.";
+    return answerNow();
+  }
   if (parts[0] === "m") {
     const rid = parts[1];
     const next = applied.value;

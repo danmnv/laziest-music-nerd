@@ -8,7 +8,7 @@ const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const KINDS = new Set(["mentions", "best", "worst", "eps", "best_songs", "worst_songs"]);
 const MAX_ITEMS = 100;
 const MESSAGE_LIMIT = 4096;
-const ANALYSIS_RETRY_MS = 6 * 3600_000;
+const ANALYSIS_RETRY_MS = 20 * 60_000;
 const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const safeText = (x, max) => typeof x === "string" && x.length <= max && !!x.trim() &&
   !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(x);
@@ -34,8 +34,9 @@ function validated(value, id) {
   if (ranked ? !(places.every((r, i) => r === i + 1) || places.every((r, i) => r === places.length - i))
              : places.some((r) => r !== null)) return null;
   const songs = value.kind.endsWith("_songs");
-  if (songs && (!items.every(({ song_id }) => typeof song_id === "string" && VIDEO_ID.test(song_id) && song_id !== id)
-      || new Set(items.map(x => x.song_id)).size !== items.length)) return null;
+  const linked = items.filter(x => x.song_id !== undefined);
+  if (songs && (!linked.every(({ song_id }) => typeof song_id === "string" && VIDEO_ID.test(song_id) && song_id !== id)
+      || new Set(linked.map(x => x.song_id)).size !== linked.length)) return null;
   return { layout: 2, title: value.title, kind: value.kind,
     items: items.map(({ artist, album, rank, song_id }) => ({ artist, album, rank, ...(songs ? { song_id } : {}) })) };
 }
@@ -88,6 +89,11 @@ export function renderYearEnd(env, id, list) {
       pages.push([]);
       size = 0;
     }
+    if (songs && !item.song_id) {
+      pages.at(-1).push(number + escape(title));
+      size += n;
+      continue;
+    }
     const link = songs ? `https://www.youtube.com/watch?v=${item.song_id}` : startLink(env, `ye:${id}_${i + 1}`);
     pages.at(-1).push(`${number}<a href="${link}">${escape(title)}</a>`);
     size += n;
@@ -138,6 +144,45 @@ export async function warnYearEnd(env, body, notify) {
   return { error: "notification not confirmed" };
 }
 
+// A draft is immutable. Approval queues it for the usual runner, respecting quiet hours
+// and the same manifest and Telegram message IDs as automatic delivery.
+export async function reviewYearEnd(env, body, notify) {
+  const { video_id: id, review } = body;
+  if (typeof id !== "string" || !VIDEO_ID.test(id) || !review || !safeText(review.title, 100) ||
+      !KINDS.has(review.kind) || typeof review.reason !== "string" || !env.OWNER_ID) {
+    return { error: "invalid review" };
+  }
+  if (await get(env, manifestKey(id))) return { ok: true, status: "already_saved" };
+  const list = validated(review, id);
+  const key = `year-end:${id}:${list ? "draft" : "incomplete"}`;
+  if (!await insert(env, key, JSON.stringify(list))) return { ok: true, status: "already_warned" };
+  const head = `List Week · ${review.title}\nhttps://youtu.be/${id}\n${review.reason.slice(0, 450)}`;
+  const pages = [head + (list ? "\nСверь места и названия с видео. Автопроверка продолжится."
+    : "\nПолный список не подтверждён. Публикация заблокирована.\n" + String(review.partial || "").slice(0, 2800))];
+  if (list) {
+    pages.push("");
+    for (const row of list.items) {
+      const line = `${row.rank ?? "•"}. ${row.artist} — ${row.album}\n`;
+      if (pages.at(-1).length + line.length > 3900) pages.push("");
+      pages[pages.length - 1] += line;
+    }
+  }
+  for (const [i, text] of pages.entries()) {
+    const reply = await notify(text, list && i === pages.length - 1 ? `yeapprove:${id}` : null);
+    if (!reply?.ok) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(key).run();
+      return { error: "owner notification failed" };
+    }
+  }
+  return { ok: true, status: "notified" };
+}
+
+export async function approveYearEnd(env, id) {
+  if (!VIDEO_ID.test(id)) return false;
+  const draft = await get(env, `year-end:${id}:draft`);
+  return !!draft && await insert(env, manifestKey(id), draft);
+}
+
 export async function finishYearEnd(env, body, send, now = Date.now()) {
   const id = body?.video_id;
   if (typeof id !== "string" || !VIDEO_ID.test(id)) return { error: "bad video id" };
@@ -154,41 +199,58 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
   if (preview && (!safeText(preview.title, 100) || (preview.kind !== "special" && !KINDS.has(preview.kind)))) {
     return { error: "invalid year-end preview" };
   }
+  if (preview && preview.kind !== "special") return { ok: true, status: "waiting" };
   if (!raw && !preview) {
     if (body.analyse !== true) return { ok: true, status: "waiting" };
     // Do not ask the model again every check when a fresh video cannot be read or corroborated yet.
-    const claim = await env.DB.prepare("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE " +
-      "SET value=excluded.value WHERE CAST(settings.value AS INTEGER)<=?")
-      .bind(`year-end:${id}:analysis`, String(now), now - ANALYSIS_RETRY_MS).run();
-    return { ok: true, status: claim.meta.changes === 1 ? "analyse" : "waiting" };
+    // Three rounds per video. An atomic compare-and-swap also tolerates old numeric timestamps.
+    const key = `year-end:${id}:analysis`;
+    const prior = await get(env, key);
+    const [last, rounds = 0] = (prior || "0").split(":").map(Number);
+    if (rounds >= 3 || (prior && now - last < ANALYSIS_RETRY_MS)) return { ok: true, status: "waiting" };
+    const next = `${now}:${rounds + 1}`;
+    const claimed = prior === null ? await insert(env, key, next) :
+      (await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
+        .bind(next, key, prior).run()).meta.changes === 1;
+    return { ok: true, status: claimed ? "analyse" : "waiting" };
   }
   const saved = raw ? JSON.parse(raw) : preview;
-  if (!preview && saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id)) {
+  if (!preview && saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id) &&
+      (saved.items.some(x => x.at !== undefined) || (body.songs?.length &&
+        /^[1-9]\d*$/.test(await get(env, `year-end:${id}:post:1`) || "")))) {
     // Upgrade timestamp posts in place. Never send a replacement or use description order.
     const failed = { ok: true, status: "edit_failed" };
-    if (!Array.isArray(body.songs) || body.songs.length !== saved.items.length) return failed;
+    if (!Array.isArray(body.songs)) return failed;
     const items = saved.items.map(item => {
+      if (item.song_id) return item;
       const matches = body.songs.filter(s => s?.artist === item.artist && s.album === item.album);
-      return { ...item, song_id: matches.length === 1 ? matches[0].song_id : null };
+      return matches.length === 1 ? { ...item, song_id: matches[0].song_id } : item;
     });
+    const legacy = saved.items.some(x => x.at !== undefined);
+    if (legacy && items.some(x => !x.song_id)) return failed;
     const upgraded = validated({ ...saved, items }, id);
     if (!upgraded) return failed;
     const edits = renderYearEnd(env, id, upgraded);
+    // Complete interrupted multi-page delivery before enriching the links.
+    if (!legacy && (items.every((item, i) => item === saved.items[i]) ||
+        !/^[1-9]\d*$/.test(await get(env, `year-end:${id}:post:${edits.length}`) || ""))) edits.length = 0;
     for (const [i, text] of edits.entries()) {
       const prior = await get(env, `year-end:${id}:post:${i + 1}`);
       if (!/^[1-9]\d*$/.test(prior || "") || !Number.isSafeInteger(Number(prior))) return failed;
       const reply = await send(text, Number(prior));
       if (!reply?.ok && !(reply?.error_code === 400 && /message is not modified/i.test(reply.description))) return failed;
     }
-    await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
-      .bind(JSON.stringify(upgraded), manifestKey(id), raw).run();
-    return { ok: true, status: "updated" };
+    if (edits.length) {
+      await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
+        .bind(JSON.stringify(upgraded), manifestKey(id), raw).run();
+      return { ok: true, status: "updated" };
+    }
   }
   // Reserve the same first page for both formats. Only a confirmed message ID can be upgraded.
   const pages = preview
     ? [`<b>${escape(heading(saved))}</b>\n<a href="https://youtu.be/${id}">Смотреть видео</a>\n#ListWeek`]
     : renderYearEnd(env, id, saved);
-  let sent = false;
+  let sent = false, edited = false;
   for (const [i, text] of pages.entries()) {
     const key = `year-end:${id}:post:${i + 1}`;
     const prior = await get(env, key);
@@ -202,7 +264,7 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       }
       await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
         .bind(String(messageId), key, prior).run();
-      sent = true;
+      sent = edited = true;
       continue;
     }
     if (prior || !await insert(env, key, "sending")) return { ok: true, status: "uncertain" };
@@ -226,5 +288,5 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
       return { ok: true, status: "uncertain" };
     }
   }
-  return { ok: true, status: sent ? "posted" : "already_posted" };
+  return { ok: true, status: edited ? "updated" : sent ? "posted" : "already_posted" };
 }

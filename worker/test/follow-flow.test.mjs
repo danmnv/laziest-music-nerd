@@ -1763,23 +1763,20 @@ test("same-title catalog albums have separate cards and reopen by ID from saved 
   assert.equal(calls.find((c) => c.method === "sendMessage").reply_markup.inline_keyboard[0][0].callback_data, "av:1018");
 });
 
-test("List Week sends the video once and edits that post when the full ranking arrives", async () => {
+test("List Week blocks empty rankings and edits a legacy preview when the full ranking arrives", async () => {
   const preview = { title: "Worst Albums of 2026", kind: "worst" };
   const status = async body => (await (await yearEnd(body)).json()).status;
-  assert.equal(await status({ preview }), "video_posted");
-  assert.equal(await status({ preview }), "video_only");
-  const [post] = yearEndPosts();
-  assert.match(post.text, /Худшие альбомы по версии Фантано · 2026/);
-  assert.ok(post.text.includes("https://youtu.be/" + YEAR_END));
-  assert.doesNotMatch(post.text, /blockquote/);
+  assert.equal(await status({ preview }), "waiting");
+  assert.equal(yearEndPosts().length, 0);
+  db.prepare("INSERT INTO settings (key,value) VALUES (?,?)").run(`year-end:${YEAR_END}:post:1`, "video:501");
   assert.equal(await status({ analyse: true }), "analyse");
   const list = { ...preview, items: yearEndList.items.map((x, i) => ({ ...x, rank: 2 - i })) };
   sendToTelegram = () => Response.json({ ok: false, error_code: 429 });
   assert.equal(await status({ list }), "edit_failed");
   sendToTelegram = null;
-  assert.equal(await status({}), "posted");
+  assert.equal(await status({}), "updated");
   assert.equal(await status({ preview }), "already_posted");
-  assert.equal(yearEndPosts().length, 1);
+  assert.equal(yearEndPosts().length, 0);
   const edits = calls.filter(x => x.method === "editMessageText");
   assert.equal(edits.length, 2);
   assert.ok(edits.every(x => x.message_id === 501 && x.text.includes("<blockquote expandable>")));
@@ -1787,7 +1784,7 @@ test("List Week sends the video once and edits that post when the full ranking a
 
 test("an uncertain List Week preview cannot trigger a duplicate full post", async () => {
   sendToTelegram = () => { throw new TypeError("timeout"); };
-  const preview = { title: yearEndList.title, kind: yearEndList.kind };
+  const preview = { title: yearEndList.title, kind: "special" };
   assert.equal((await (await yearEnd({ preview })).json()).status, "uncertain");
   sendToTelegram = null;
   assert.equal((await (await yearEnd({ list: yearEndList })).json()).status, "uncertain");
@@ -1906,4 +1903,47 @@ test("old List Week links use saved catalog data and resolve a review under a di
   assert.match(record.caption, /First 2:01/);
   assert.match(record.caption, /https:\/\/music.apple.com\/us\/album\/record\/1/);
   assert.equal(yearEndPosts().length, 1);
+});
+
+test("partial song links are optional and a later edit adds only matched links", async () => {
+  const list = { title: "Top 2 Songs of 2026", kind: "best_songs",
+    items: yearEndList.items.map((x, i) => ({ ...x, rank: 2 - i })) };
+  list.items[0].song_id = "aaaaaaaaaaa";
+  const status = async body => (await (await yearEnd(body)).json()).status;
+  assert.equal(await status({ list }), "posted");
+  assert.doesNotMatch(yearEndPosts()[0].text, /undefined|start=ye_/);
+  assert.match(yearEndPosts()[0].text, /1\. Radiohead/);
+  assert.equal(await status({ songs: [list.items[0]] }), "already_posted");
+  const songs = [{ ...list.items[1], song_id: "bbbbbbbbbbb" }];
+  assert.equal(await status({ songs }), "updated");
+  assert.equal(await status({ songs }), "already_posted");
+  assert.equal(yearEndPosts().length, 1);
+  assert.equal(calls.filter(x => x.method === "editMessageText").length, 1);
+});
+
+test("only owner approval queues a complete draft for the normal check", async () => {
+  const review = { ...yearEndList, reason: "verify" };
+  await yearEnd({ review: { ...review, items: null, partial: "fragment" } });
+  assert.equal(calls.at(-1).chat_id, OWNER);
+  assert.ok(!calls.at(-1).reply_markup);
+  await yearEnd({ review });
+  const button = calls.at(-1).reply_markup.inline_keyboard[0][0].callback_data;
+  await press(OTHER, button);
+  assert.equal((await (await yearEnd({})).json()).status, "waiting");
+  await press(OWNER, button);
+  assert.equal(yearEndPosts().length, 0);
+  assert.equal((await (await yearEnd({})).json()).status, "posted");
+  await press(OWNER, button);
+  assert.equal((await (await yearEnd({})).json()).status, "already_posted");
+  assert.equal(yearEndPosts().length, 1);
+});
+
+test("List Week limits analysis to three scheduled rounds, including legacy claims", async () => {
+  const key = `year-end:${YEAR_END}:analysis`;
+  const old = Date.now() - 30 * 60_000;
+  db.prepare("INSERT INTO settings (key,value) VALUES (?,?)").run(key, String(old));
+  for (let n = 1; n <= 4; n++) {
+    assert.equal((await (await yearEnd({ analyse: true })).json()).status, n <= 3 ? "analyse" : "waiting");
+    db.prepare("UPDATE settings SET value=? WHERE key=?").run(`${old}:${n}`, key);
+  }
 });

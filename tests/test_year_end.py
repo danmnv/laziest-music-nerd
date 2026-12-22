@@ -104,7 +104,9 @@ class YearEndTest(unittest.TestCase):
         self.assertEqual([(r["rank"], r["song_id"]) for r in rows], [(2, "bbbbbbbbbbb"), (1, "aaaaaaaaaaa")])
         for invalid in ("", "Reaction: https://youtu.be/ccccccccccc", "https://youtu.be/" + ID,
                         "https://youtu.be/bbbbbbbbbbb", "https://youtu.be.example.org/aaaaaaaaaaa"):
-            self.assertFalse(ye.song_links(desc.replace("https://youtu.be/aaaaaaaaaaa?si=abc", invalid), ID))
+            links = ye.song_links(desc.replace("https://youtu.be/aaaaaaaaaaa?si=abc", invalid), ID)
+            self.assertEqual(list(links.values()), [] if invalid.endswith("/bbbbbbbbbbb") else ["bbbbbbbbbbb"])
+        self.assertEqual(len(ye.confirmed_items(answer(pairs, True), spec, {}, {})), 2)
 
     def test_worst_list_keeps_original_countdown_not_alphabetical_description(self):
         known = ye.description_items("\n".join(f"{a} - {b}" for a, b in sorted(WORST)))
@@ -182,21 +184,36 @@ class YearEndTest(unittest.TestCase):
                                       ye.list_spec("Worst Albums of 2026"), known)
             self.assertEqual([r["rank"] for r in rows], [2, 1])
 
-    def test_video_only_when_analysis_fails_or_links_are_missing(self):
-        for title, status in [("Worst Albums of 2026", "analyse"), ("Top 10 Worst Songs of 2026", "waiting")]:
+    def test_no_links_still_analyzes_and_never_previews_a_ranking(self):
+        title = "Top 2 Songs of 2026"
+        pairs = [("Z", "Song"), ("A", "Another")]
+        full = answer(pairs, True)
+        for last in (full, None, dict(full, complete=False)):
             with (
                 patch.dict("os.environ", {"MODE": "run", "QUIET_HOURS": "", "GEMINI_API_KEY": "mock"}),
                 patch.object(ye.watch, "worker", return_value=("https://worker.test", "secret")),
-                patch.object(ye.youtube, "latest_uploads", return_value=[dict(UPLOAD, title=title)]),
-                patch.object(ye, "analyse", side_effect=TimeoutError) as ai,
-                patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": status},
-                                                              {"ok": True, "status": "video_posted"}]) as worker,
+                patch.object(ye.youtube, "latest_uploads", return_value=[dict(UPLOAD, title=title, desc="")]),
+                patch.object(ye, "analyse", side_effect=[TimeoutError, {"items": []}, last]) as ai,
+                patch.object(ye.http, "get_json", side_effect=[{"ok": True, "status": "analyse"},
+                                                              {"ok": True, "status": "posted"}]) as worker,
             ):
                 ye.run(NOW)
-            self.assertEqual(worker.call_args_list[0].kwargs["json_body"]["analyse"], status == "analyse")
-            self.assertEqual(ai.call_count, int(status == "analyse"))
-            self.assertEqual(worker.call_args.kwargs["json_body"],
-                             {"video_id": ID, "preview": {"title": title, "kind": ye.list_spec(title)[1]}})
+            self.assertTrue(worker.call_args_list[0].kwargs["json_body"]["analyse"])
+            self.assertEqual(tuple(c.args[-1] for c in ai.call_args_list), ye.MODELS)
+            body = worker.call_args.kwargs["json_body"]
+            self.assertNotIn("preview", body)
+            if last is full:
+                self.assertEqual([x["rank"] for x in body["list"]["items"]], [2, 1])
+            else:
+                self.assertEqual(bool(body["review"]["items"]), bool(last))
+
+    def test_helium_video_response(self):
+        raw = {"status": "completed", "steps": [{"type": "model_output", "content": [
+            {"type": "text", "text": json.dumps(answer(MENTIONS))}]}]}
+        with patch.object(ye.http, "get_json", return_value=raw) as api:
+            self.assertEqual(ye.analyse(UPLOAD, ye.list_spec(UPLOAD["title"]), "mock", "gemini-helium"),
+                             answer(MENTIONS))
+            self.assertIn(ID, api.call_args.kwargs["json_body"]["input"][1]["uri"])
 
     def test_description_labels_respect_season_and_exclusions(self):
         for title, desc, expected in [
