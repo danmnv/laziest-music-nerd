@@ -170,6 +170,18 @@ class YearEndTest(unittest.TestCase):
                 ye.run(NOW)
                 worker.assert_not_called()
 
+    def test_top_50_ends_before_signed_editor_shout_out(self):
+        pairs = [(f"Artist {i}", f"Song {i}") for i in range(50)]
+        main = "\n".join(f"{a} - {b}\nhttps://youtu.be/{i:011d}" for i, (a, b) in enumerate(pairs))
+        for note in ("& i'll shout out a handful of my favs by artists who didn't make Anthony's list 🫶🏻 - austen",
+                     "I’ll shout out artists who did not make Fantano’s list — editor"):
+            desc = main + "\n" + note + "\nOther - Pick\nhttps://youtu.be/aaaaaaaaaaa"
+            known, links = ye.description_items(desc), ye.song_links(desc, ID)
+            self.assertEqual((len(known), len(links)), (50, 50))
+            rows = ye.confirmed_items(answer(pairs[::-1], True), ye.list_spec("Top 50 Songs of 2026"), known, links)
+            self.assertEqual((rows[0]["rank"], rows[0]["song_id"]), (50, "00000000049"))
+        self.assertEqual(len(ye.description_items(main + "\nShout Out - My List")), 51)
+
     def test_signed_editor_notes_are_not_extra_albums_or_songs(self):
         for note, url in [("i'll give a dishonorable mention to another record lol - austen",
                            "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
