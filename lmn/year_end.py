@@ -16,6 +16,10 @@ CHAPTER = re.compile(r"^(?:\d{1,2}:)?\d{1,2}:\d{2}\s+[-–—]?\s*")
 # A signed editor's aside can look like "Artist - Title", even with a YouTube link below it.
 ASIDE = re.compile(r"^(?:(?:i|we)(?:['’]ll| will)? (?:give |add )?(?:an? )?)?"
                    r"(?:dis)?honou?rable mentions?(?: to\b|:|$)", re.I)
+# A signed editor's introduction and every pick below it are outside the main ranking.
+EDITOR_PICKS = re.compile(
+    r"^&?\s*(?:i|we)(?:['’]ll| will)?\s+shout out\b.*\b(?:didn['’]t|did not) make "
+    r"(?:anthony|fantano)['’]s list\b", re.I)
 WINDOW = timedelta(days=28)
 MAX_ITEMS = 100
 PROMPT = """Watch the public Anthony Fantano video attached above. Extract ONLY releases in the main year-end list.
@@ -128,6 +132,8 @@ def list_lines(desc):
     """Use the same boundaries for label validation and direct song links."""
     for raw in (desc or "").splitlines():
         line = raw.strip()
+        if EDITOR_PICKS.match(line):
+            break
         if line.startswith("====") or re.search(r"editor.?s.? (?:lists?|picks)|^\w+['’]s list:", line, re.I):
             break
         if line:
