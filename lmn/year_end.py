@@ -161,19 +161,21 @@ SONG_LINK = re.compile(
 def song_links(desc, video_id):
     """Only a direct link immediately below a named entry. Ignore reactions and footer links."""
     lines = list(list_lines(desc))
-    links = {}
+    links, seen = {}, set()
     for name, link in zip(lines, lines[1:]):
         rows = description_items(name)
         if not rows:
             continue
         key = next(iter(rows))
         match = SONG_LINK.fullmatch(link)
-        if not match or key in links or match[1] == video_id:
-            return {}
-        links[key] = match[1]
-    if len(set(links.values())) != len(links) or links.keys() != description_items(desc).keys():
-        return {}
-    return links
+        if key in seen:
+            links.pop(key, None)
+            continue
+        seen.add(key)
+        if match and match[1] != video_id:
+            links[key] = match[1]
+    ids = list(links.values())
+    return {k: v for k, v in links.items() if ids.count(v) == 1}
 
 
 def confirmed_items(answer, spec, known, links=None):
@@ -213,9 +215,7 @@ def confirmed_items(answer, spec, known, links=None):
                 return None
         places.append(place)
         row = {"artist": ar, "album": al, "rank": place}
-        if kind.endswith("_songs"):
-            if not links or key not in links:
-                return None
+        if kind.endswith("_songs") and links and key in links:
             row["song_id"] = links[key]
         checked.append(row)
     if not known.keys() <= seen:
@@ -227,10 +227,16 @@ def confirmed_items(answer, spec, known, links=None):
     return checked
 
 
-def analyse(upload, spec, key):
+MODELS = ("gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash")
+
+
+def analyse(upload, spec, key, model):
+    """One request per model. Retry even a successful HTTP response if the ranking fails validation."""
     vid = upload["video_id"]
     known = description_items(upload.get("desc"))
     prompt = PROMPT
+    if spec[2]:
+        prompt += f"\nThe title announces {spec[2]} places. Verify each from the video."
     if spec[1].endswith("_songs"):
         prompt += ("\nThis is a SONG ranking. Put the song title in the album field. "
                    "Use the supplied artist and song labels verbatim, including featured artists, "
@@ -242,17 +248,51 @@ def analyse(upload, spec, key):
          json.dumps([(a, b) for a, b, _ in list(known.values())[:MAX_ITEMS]], ensure_ascii=False)},
     ]}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json",
                                "mediaResolution": "MEDIA_RESOLUTION_LOW", "maxOutputTokens": 16384}}
-    _, raw = gemini.generate(body, key, budget=540, call_timeout=360)
-    try:
+    if model == "gemini-helium":
+        parts = body["contents"][0]["parts"]
+        raw = http.get_json("https://generativelanguage.googleapis.com/v1beta/interactions",
+                            method="POST", headers={"x-goog-api-key": key}, timeout=165, retries=0,
+                            json_body={"model": model, "store": False, "input": [
+                                {"type": "text", "text": parts[1]["text"] + "\nOutput JSON only, no markdown."},
+                                {"type": "video", "uri": parts[0]["fileData"]["fileUri"]}]})
+        if raw.get("status") != "completed":
+            return None
+        result = "".join(p["text"] for step in raw["steps"] if step["type"] == "model_output"
+                         for p in step["content"] if p["type"] == "text")
+    else:
+        attempts = iter([True])
+        _, raw = gemini.generate(body, key, budget=165, call_timeout=165, model_order=[model],
+                                 before_request=lambda *_: next(attempts, False))
+        if not raw:
+            return None
         candidate = raw["candidates"][0]
         if candidate.get("finishReason") not in (None, "STOP"):
             return None
         parts = candidate["content"]["parts"]
         result = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        links = song_links(upload.get("desc"), vid) if spec[1].endswith("_songs") else None
-        return confirmed_items(json.loads(result), spec, known, links)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+    return json.loads(result.strip().removeprefix("```json").removesuffix("```"))
+
+
+def review_candidate(answer, spec, links):
+    """Only offer approval for a full, ordered list. The owner must verify it against the video."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("items"), list):
         return None
+    items = answer["items"]
+    if not spec[2] or len(items) != spec[2] or not all(isinstance(x, dict) for x in items):
+        return None
+    rows = []
+    for item in items:
+        ar, al = _name(item.get("artist")), _name(item.get("album"))
+        if not ar or not al or type(item.get("rank")) is not int:
+            return None
+        row = {"artist": ar, "album": al, "rank": item["rank"]}
+        if _identity(ar, al) in links:
+            row["song_id"] = links[_identity(ar, al)]
+        rows.append(row)
+    ranks = [x["rank"] for x in rows]
+    expected = list(range(1, len(rows) + 1))
+    if ranks in (expected, expected[::-1]) and len({_identity(r["artist"], r["album"]) for r in rows}) == len(rows):
+        return rows
 
 
 def run(now=None):
@@ -296,33 +336,57 @@ def run(now=None):
         header = {"title": title, "kind": spec[1]}
         try:
             request = {"video_id": vid, "analyse": bool(key) and not used}
-            if spec[1].endswith("_songs"):
-                desc = upload.get("desc")
-                links = song_links(desc, vid)
-                if not links or (spec[2] and len(links) != spec[2]):
-                    print(f"::warning::List Week {vid}: не удалось сопоставить все ссылки на треки")
-                    request["analyse"] = False
-                else:
-                    # Upgrade legacy timestamp posts by name, never by description order.
-                    request["songs"] = [{"artist": a, "album": b, "song_id": links[k]}
-                                        for k, (a, b, _) in description_items(desc).items()]
-            status = "waiting" if spec[1] == "special" else tell(request)
+            desc = upload.get("desc")
+            known = description_items(desc)
+            links = song_links(desc, vid) if spec[1].endswith("_songs") else {}
+            if links:
+                request["songs"] = [{"artist": a, "album": b, "song_id": links[k]}
+                                    for k, (a, b, _) in known.items() if k in links]
+            status = tell({"video_id": vid, "preview": header}) if spec[1] == "special" else tell(request)
             if status == "analyse":
                 used = True
-                try:
-                    rows = analyse(upload, spec, key)
-                except Exception as ex:
-                    print(f"::warning::List Week {vid}: ошибка анализа ({type(ex).__name__})")
-                    rows = None
-                if rows is None:
-                    print(f"::warning::List Week {vid}: список не подтверждён, "
-                          f"в описании позиций: {len(description_items(upload.get('desc')))}")
-                    status = "waiting"
+                draft, partial, reasons = None, [], []
+                for model in MODELS:
+                    try:
+                        answer = analyse(upload, spec, key, model)
+                        rows = confirmed_items(answer, spec, known, links)
+                        if rows:
+                            print(f"List Week {vid}: {model}, {len(rows)} позиций, ссылок: {len(links)}")
+                            break
+                        draft = draft or review_candidate(answer, spec, links)
+                        items = answer.get("items") if isinstance(answer, dict) else None
+                        reason = "нет ответа"
+                        if isinstance(items, list):
+                            reason = f"позиций {len(items)}/{spec[2] or len(known) or '?'}, проверка не пройдена"
+                            if answer.get("complete") is not True:
+                                reason += ", модель не подтвердила полноту"
+                            elif any(not isinstance(x, dict) or type(x.get("at")) is not int for x in items):
+                                reason += ", нет времени представления"
+                            elif spec[1] != "mentions" and any(x.get("rank_source") not in ("shown", "spoken") for x in items):
+                                reason += ", не подтверждены номера мест"
+                            else:
+                                missing = known.keys() - {_identity(_name(x.get("artist")), _name(x.get("album")))
+                                                          for x in items}
+                                if missing:
+                                    reason += f", не совпало с описанием: {len(missing)}"
+                            labels = [f"{x.get('rank') or '?'}. {_name(x.get('artist'))} — {_name(x.get('album'))}"
+                                      for x in items[:MAX_ITEMS] if isinstance(x, dict)]
+                            if len(labels) > len(partial):
+                                partial = labels
+                    except Exception as ex:
+                        reason = type(ex).__name__
+                    reasons.append(f"{model}: {reason}")
+                    print(f"::warning::List Week {vid}: {reasons[-1]}")
                 else:
-                    status = tell({"video_id": vid, "list": {**header, "items": rows}})
+                    status = tell({"video_id": vid, "review": {**header, "items": draft,
+                                   "reason": "\n".join(reasons), "partial": "\n".join(partial)[:2800]}})
+                    print(f"List Week {vid}: {status}")
+                    continue
+                status = tell({"video_id": vid, "list": {**header, "items": rows}})
             if status == "waiting":
-                # A failed analysis, missing links or a previous runner timeout must not hide the video.
-                status = tell({"video_id": vid, "preview": header})
+                if not key:
+                    warn(vid, "delivery")
+                continue
             if status == "posted":
                 print(f"List Week {vid}: пост отправлен")
             elif status in ("already_posted", "updated", "video_posted", "video_only"):
