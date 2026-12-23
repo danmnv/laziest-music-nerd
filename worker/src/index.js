@@ -178,7 +178,7 @@ export default {
           }));
           return json(result, result.ok ? 200 : 400);
         }
-        const result = await finishYearEnd(env, body, (text, messageId) => tg(env, messageId ? "editMessageText" : "sendMessage", {
+        const result = await finishYearEnd({ ...env, loadReviews: () => archive(env) }, body, (text, messageId) => tg(env, messageId ? "editMessageText" : "sendMessage", {
           ...(messageId ? { message_id: messageId } : {}),
           chat_id: env.CHANNEL, text, parse_mode: "HTML", link_preview_options: { is_disabled: true },
         }, AbortSignal.timeout(20_000)));
