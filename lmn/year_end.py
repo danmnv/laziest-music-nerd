@@ -247,6 +247,17 @@ def analyse(upload, spec, key, model):
         prompt += ("\nThis is a SONG ranking. Put the song title in the album field. "
                    "Use the supplied artist and song labels verbatim, including featured artists, "
                    "when matching a song. Do not supply URLs.")
+    aliases = {}
+    for i, (artist, title, _) in enumerate(list(known.values())[:MAX_ITEMS]):
+        if sum(not c.isalnum() and not c.isspace() for c in artist + title) >= 15:
+            label = f"SYMBOL_RELEASE_{i}"
+            if _identity(label, label) not in known:
+                aliases[label] = (artist, title)
+    if aliases:
+        prompt += ("\nFor these symbol-heavy releases only, if you see the matching release in the video, "
+                   "use its exact short label for BOTH artist and album instead of transcribing the symbols. "
+                   "The label is unrelated to rank. Never assign it by elimination. Label to [artist, album]: "
+                   + json.dumps(aliases, ensure_ascii=False))
     # Only the public video and the public artist/title labels go to the existing Gemini integration.
     body = {"contents": [{"parts": [
         {"fileData": {"fileUri": f"https://www.youtube.com/watch?v={vid}"}},
@@ -276,7 +287,13 @@ def analyse(upload, spec, key, model):
             return None
         parts = candidate["content"]["parts"]
         result = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    return json.loads(result.strip().removeprefix("```json").removesuffix("```"))
+    answer = json.loads(result.strip().removeprefix("```json").removesuffix("```"))
+    if aliases and isinstance(answer, dict) and isinstance(answer.get("items"), list):
+        for item in answer["items"]:
+            if isinstance(item, dict) and isinstance(label := item.get("artist"), str):
+                if label in aliases and item.get("album") == label:
+                    item["artist"], item["album"] = aliases[label]
+    return answer
 
 
 def review_candidate(answer, spec, links):
