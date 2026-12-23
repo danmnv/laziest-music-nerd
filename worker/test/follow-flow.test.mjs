@@ -1938,12 +1938,18 @@ test("only owner approval queues a complete draft for the normal check", async (
   assert.equal(yearEndPosts().length, 1);
 });
 
-test("List Week limits analysis to three scheduled rounds, including legacy claims", async () => {
+test("List Week resumes exhausted and legacy claims and backs off without stopping", async () => {
   const key = `year-end:${YEAR_END}:analysis`;
   const old = Date.now() - 30 * 60_000;
   db.prepare("INSERT INTO settings (key,value) VALUES (?,?)").run(key, String(old));
   for (let n = 1; n <= 4; n++) {
-    assert.equal((await (await yearEnd({ analyse: true })).json()).status, n <= 3 ? "analyse" : "waiting");
+    assert.equal((await (await yearEnd({ analyse: true })).json()).status, "analyse");
+    assert.equal((await (await yearEnd({ analyse: true })).json()).status, "waiting");
     db.prepare("UPDATE settings SET value=? WHERE key=?").run(`${old}:${n}`, key);
+  }
+  for (const [rounds, minutes, status] of [[12, 30, "waiting"], [12, 61, "analyse"],
+                                         [24, 90, "waiting"], [40, 241, "analyse"]]) {
+    db.prepare("UPDATE settings SET value=? WHERE key=?").run(`${Date.now() - minutes * 60_000}:${rounds}`, key);
+    assert.equal((await (await yearEnd({ analyse: true })).json()).status, status);
   }
 });
