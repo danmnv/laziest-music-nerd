@@ -82,7 +82,8 @@ export function renderYearEnd(env, id, list) {
   const pages = [[]];
   let size = 0;
   for (const [i, item] of list.items.entries()) {
-    const title = `${item.artist} — ${item.album}`;
+    const alias = item.reviewId === "6a5e94e44bbf3cc762d3b094" ? " (Four Tet)" : "";
+    const title = `${item.artist}${alias} — ${item.album}`;
     const number = item.rank === null ? "" : `${item.rank}. `;
     const n = (number + title + "\n").length;
     if (size + n > room) {
@@ -94,7 +95,8 @@ export function renderYearEnd(env, id, list) {
       size += n;
       continue;
     }
-    const link = songs ? `https://www.youtube.com/watch?v=${item.song_id}` : startLink(env, `ye:${id}_${i + 1}`);
+    const link = songs ? `https://www.youtube.com/watch?v=${item.song_id}` :
+      startLink(env, item.reviewId ? `a:${item.reviewId}` : `ye:${id}_${i + 1}`);
     pages.at(-1).push(`${number}<a href="${link}">${escape(title)}</a>`);
     size += n;
   }
@@ -215,6 +217,32 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
     return { ok: true, status: claimed ? "analyse" : "waiting" };
   }
   const saved = raw ? JSON.parse(raw) : preview;
+  // Upgrade the already published Top 50 once, without changing page/slot identifiers.
+  if (id === "k2KRC5aQFtc" && raw && saved.kind === "best" && saved.items.length === 50 && !saved.pinLinks) {
+    const prior = await get(env, `year-end:${id}:post:1`);
+    if (/^[1-9]\d*$/.test(prior || "") && Number.isSafeInteger(Number(prior))) {
+      const failed = { ok: true, status: "edit_failed" };
+      const archive = await env.loadReviews();
+      const items = saved.items.map(item => {
+        // The review uses a different truncation of the same symbol-heavy title.
+        const matches = item.rank === 43 && item.artist.startsWith("⣎⡇")
+          ? archive.filter(a => a.id === "6a5e94e44bbf3cc762d3b094" && a.artist_name.startsWith("⣎⡇"))
+          : yearEndReviewMatches(archive, item.artist, item.album, saved.kind);
+        return matches.length === 1 && /^[a-zA-Z0-9_-]{1,60}$/.test(matches[0].id || "")
+          ? { ...item, reviewId: matches[0].id } : item;
+      });
+      if (!items.some(item => item.reviewId) || await get(env, `year-end:${id}:post:2`)) return failed;
+      const upgraded = { ...saved, items, pinLinks: true };
+      const edits = renderYearEnd(env, id, upgraded);
+      if (edits.length !== 1) return failed;
+      const reply = await send(edits[0], Number(prior));
+      if (!reply?.ok && !(reply?.error_code === 400 && /message is not modified/i.test(reply.description))) return failed;
+      await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
+        .bind(JSON.stringify(upgraded), manifestKey(id), raw).run();
+      console.log(`List Week: updated ${items.filter(x => x.reviewId).length} review links`);
+      return { ok: true, status: "updated" };
+    }
+  }
   if (!preview && saved.kind.endsWith("_songs") && saved.items.some(x => !x.song_id) &&
       (saved.items.some(x => x.at !== undefined) || (body.songs?.length &&
         /^[1-9]\d*$/.test(await get(env, `year-end:${id}:post:1`) || "")))) {
