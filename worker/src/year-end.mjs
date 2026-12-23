@@ -202,12 +202,12 @@ export async function finishYearEnd(env, body, send, now = Date.now()) {
   if (preview && preview.kind !== "special") return { ok: true, status: "waiting" };
   if (!raw && !preview) {
     if (body.analyse !== true) return { ok: true, status: "waiting" };
-    // Do not ask the model again every check when a fresh video cannot be read or corroborated yet.
-    // Three rounds per video. An atomic compare-and-swap also tolerates old numeric timestamps.
+    // Back off during prolonged outages. Existing three-round claims resume automatically.
     const key = `year-end:${id}:analysis`;
     const prior = await get(env, key);
     const [last, rounds = 0] = (prior || "0").split(":").map(Number);
-    if (rounds >= 3 || (prior && now - last < ANALYSIS_RETRY_MS)) return { ok: true, status: "waiting" };
+    const delay = rounds < 12 ? ANALYSIS_RETRY_MS : rounds < 24 ? 60 * 60_000 : 4 * 60 * 60_000;
+    if (prior && now - last < delay) return { ok: true, status: "waiting" };
     const next = `${now}:${rounds + 1}`;
     const claimed = prior === null ? await insert(env, key, next) :
       (await env.DB.prepare("UPDATE settings SET value=? WHERE key=? AND value=?")
