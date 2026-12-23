@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
-import { renderYearEnd, yearEndReviewMatches } from "../src/year-end.mjs";
+import { finishYearEnd, renderYearEnd, yearEndReviewMatches } from "../src/year-end.mjs";
 import { pack } from "../src/archive.mjs";
 import { ce, EMOJI } from "../src/emoji.mjs";
 
@@ -1952,4 +1952,22 @@ test("List Week resumes exhausted and legacy claims and backs off without stoppi
     db.prepare("UPDATE settings SET value=? WHERE key=?").run(`${Date.now() - minutes * 60_000}:${rounds}`, key);
     assert.equal((await (await yearEnd({ analyse: true })).json()).status, status);
   }
+});
+
+test("Top 50 edits the existing message once with pinned links and preserves missing review slots", async () => {
+  const id = "k2KRC5aQFtc";
+  const items = Array.from({ length: 50 }, (_, i) => ({ rank: 50 - i, artist: "artist", album: "album" + i }));
+  items[0] = { rank: 50, artist: "Isobel", album: "scarlet" };
+  const save = db.prepare("INSERT INTO settings (key,value) VALUES (?,?)");
+  save.run(`year-end:${id}:list`, JSON.stringify({ title: "Top 50 Albums of 2026", kind: "best", items, layout: 2 }));
+  save.run(`year-end:${id}:post:1`, "123");
+  const edits = [];
+  const run = () => finishYearEnd({ ...env, BOT_USERNAME: "test_bot", loadReviews: async () => [ISOBEL] },
+    { video_id: id }, (text, message) => { edits.push({ text, message }); return { ok: true }; });
+  assert.equal((await run()).status, "updated");
+  assert.equal((await run()).status, "already_posted");
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0].message, 123);
+  assert.ok(edits[0].text.includes("?start=a_" + ISOBEL.id));
+  assert.ok(edits[0].text.includes("?start=ye_" + id + "_2"));
 });
