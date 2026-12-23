@@ -42,6 +42,21 @@ def answer(pairs, ranked=False):
 
 
 class YearEndTest(unittest.TestCase):
+    def test_symbol_labels_round_trip_only_as_an_explicit_pair(self):
+        artist, album = "☆★" * 6, "● ○ ● ○"
+        upload = {"video_id": ID, "desc": f"{artist} - {album}"}
+        spec = (2026, "best", 1)
+        label = "SYMBOL_RELEASE_0"
+        for title in (label, "other"):
+            data = {"complete": True, "items": [{"artist": label, "album": title, "at": 10,
+                                                 "rank": 1, "rank_source": "shown"}]}
+            raw = {"candidates": [{"content": {"parts": [{"text": json.dumps(data)}]}}]}
+            with patch.object(ye.gemini, "generate", return_value=("mock", raw)) as ai:
+                answer = ye.analyse(upload, spec, "mock", "flash")
+                self.assertIn(label, ai.call_args.args[0]["contents"][0]["parts"][1]["text"])
+            rows = ye.confirmed_items(answer, spec, ye.description_items(upload["desc"]))
+            self.assertEqual(rows, [{"artist": artist, "album": album, "rank": 1}] if title == label else None)
+
     def test_recognises_fantanos_year_end_titles_only(self):
         for title, spec in {
             "Honorable Mentions of 2026": (2026, "mentions", None),
