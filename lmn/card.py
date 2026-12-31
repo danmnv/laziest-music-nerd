@@ -1,4 +1,4 @@
-"""Channel card (photo caption + buttons) and the channel's pinned list of the last 30 reviews."""
+"""Channel card (rich message or legacy photo caption) and the channel's pinned list of the last 30 reviews."""
 import html
 import os
 import re
@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from . import gemini, links, tnd
 from .colors import EMOJI, color, label
 
+RICH_LIMIT = 32768
 CAPTION_LIMIT = 1024
 MESSAGE_LIMIT = 4096
 SITE_URL = os.environ.get("SITE_URL") or "https://laziest-music-nerd.pages.dev"  # an empty variable counts as unset
@@ -106,8 +107,7 @@ def tracklist(r, limit=None, more_url=None):
     return out
 
 
-CARD_V = 2  # the card's layout: 2 = the bot's and the channel's cards made the same (owner, 2026-11-08). A channel post
-#            sent with an older layout is not edited any more (refresh): "уже опубликованные в канале не надо переписывать"
+CARD_V = 3  # Rich messages. Automatic updates leave earlier channel layouts alone.
 
 
 def nth_line(r):
@@ -117,7 +117,7 @@ def nth_line(r):
     return f"{n + 1}-й из {n + 1} обзоров артиста" if n else ""
 
 
-def _caption(r, ai, limit, drop=()):
+def _paragraphs(r, ai, drop=()):
     name = f"{e(r['artist_name'])} — {e(links.self_titled(r['artist_name'], r['album']))}"
     # plain text, not a link to the site: a link's text can't be copied in Telegram (owner, 2026-11-02); the year as
     # on the bot's card
@@ -159,13 +159,22 @@ def _caption(r, ai, limit, drop=()):
     moods = gemini.shown_moods(ai.get("moods"))[:2]  # the same list as the buttons (and the Worker's cardMoods)
     if moods and "moods" not in drop:
         paras.append(f"<b>Вайб для:</b> {e(' / '.join(gemini.vibe(m) for m in moods))} <i>(догадка ИИ, поправь кнопками)</i>")
-    tl = tracklist(r, limit, more_url=tracks_url(r)) if limit != 0 else []
-    if tl:
-        legend = " (★ — выделил Фантано)" if any(x.endswith("★") for x in tl) else ""
-        # the quote stands out by itself: no blank lines around it, the links right under it (owner, 2026-11-02)
-        quote = f"<blockquote expandable><b>Треклист</b>{legend}\n" + "\n".join(tl) + "</blockquote>\n" + links_line(r)
-        paras = [p for p in paras if p]
-        paras[-1] += "\n" + quote
+    return [p for p in paras if p]
+
+
+def _tracks(r, limit):
+    tl = tracklist(r, limit, more_url=tracks_url(r)) if limit else []
+    if not tl:
+        return ""
+    legend = " (★ — выделил Фантано)" if any(x.endswith("★") for x in tl) else ""
+    return "<blockquote expandable><b>Треклист</b>" + legend + "\n" + "\n".join(tl) + "</blockquote>"
+
+
+def _caption(r, ai, limit, drop=()):
+    paras = _paragraphs(r, ai, drop)
+    tracks = _tracks(r, limit)
+    if tracks:
+        paras[-1] += "\n" + tracks + "\n" + links_line(r)
     else:
         paras.append(links_line(r))
     if SITE_LIVE:  # our site, worded so it can't be taken for the artist's or the album's (owner, 2026-11-02); right under
@@ -301,8 +310,43 @@ def links_line(r):
     return " · ".join(f'<a href="{html.escape(u)}">{e(t)}</a>' for t, u in link_items(r))
 
 
+def rich_links(r):
+    main, direct, search = [], [], []
+    for name, url in link_items(r):
+        if name in ("Видеообзор", "Обзор"):
+            main.append(("▶️ Обзор Фантано" if r.get("video_id") else "Обзор Фантано", url))
+        elif name.startswith("искать в ") or name == "AOTY":
+            search.append(("🔎 " + name.removeprefix("искать в "), url))
+        else:
+            direct.append((name, url))
+    if SITE_LIVE:
+        main.append(("🌐 На нашем сайте", page_url(r)))
+    rows = []
+    for items, style in [(main, ' style="primary"'), (direct, ' style="success"'), (search, '')]:
+        for i in range(0, len(items), 3):
+            buttons = "".join(f'<tg-button type="url"{style} url="{html.escape(url)}">{e(name)}</tg-button>'
+                              for name, url in items[i:i+3])
+            rows.append(f'<tg-button-row align="center">{buttons}</tg-button-row>')
+    return "".join(rows)
+
+
+def rich_html(r):
+    # Telegram collapses the gaps between separate paragraphs. Keep the blank lines explicitly.
+    intro = "\n\n".join(_paragraphs(r, r.get("ai") or {}))
+    links_html = rich_links(r)
+    limit = len(r.get("tracks") or [])
+    while True:
+        body = "<p>" + intro + "</p>" + _tracks(r, limit)
+        if tg_len(body + links_html) <= RICH_LIMIT:
+            return body.replace("\n", "<br>") + links_html
+        if not limit:
+            # An unusually long source blurb must not block the publishing queue.
+            return "<p>" + e(html.unescape(_TAG.sub("", intro))[:15000]).replace("\n", "<br>") + "…</p>" + links_html
+        limit //= 2
+
+
 def buttons(r, with_callbacks=False):
-    """Only actions (owner, 2026-11-02); the links are the caption's last line. Without the bot there are none."""
+    """Only actions. Navigation belongs inside the message."""
     rows = []
     if with_callbacks:
         sid = r["id"]
