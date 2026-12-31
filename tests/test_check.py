@@ -28,8 +28,12 @@ class FakeTelegram:
         self.sent.append(text)
         return {"message_id": self.next_id}
 
-    def send_photo_file(self, *a, **kw):
-        raise AssertionError("no covers in these tests")
+    def rich(self, chat_id, html, buttons, *, cover=None, message_id=None):
+        if cover is not None:
+            raise AssertionError("no covers in these tests")
+        if message_id is None:
+            return self.send_message(chat_id, html, buttons)
+        return self.edit_message(chat_id, message_id, html, buttons)
 
     def edit_message(self, chat_id, message_id, text, buttons=None):
         self.edited.append(message_id)
@@ -72,6 +76,9 @@ class HourlyRunTest(unittest.TestCase):
 
     def cards(self):
         return [t for t in self.tg.sent if "Последние 30 обзоров" not in t]
+
+    def card_titles(self):
+        return [c.removeprefix("<p>").split("<br>")[0] for c in self.cards()]
 
     def seed(self, n=2):
         self.posts = [tnd_post(i) for i in range(n)]
@@ -164,10 +171,10 @@ class HourlyRunTest(unittest.TestCase):
         self.tg.fail_on = {"Album 10"}
         with self.assertRaises(SystemExit):
             self.run_once()
-        self.assertEqual([c.split("\n")[0] for c in self.cards()], ["<b>Artist 11 — Album 11</b>"])
+        self.assertEqual(self.card_titles(), ["<b>Artist 11 — Album 11</b>"])
         self.tg.fail_on = set()
         self.run_once()
-        self.assertEqual([c.split("\n")[0] for c in self.cards()], ["<b>Artist 11 — Album 11</b>", "<b>Artist 10 — Album 10</b>"])
+        self.assertEqual(self.card_titles(), ["<b>Artist 11 — Album 11</b>", "<b>Artist 10 — Album 10</b>"])
 
     def test_at_most_n_cards_per_run_rest_next_hour(self):
         self.seed()
@@ -177,7 +184,7 @@ class HourlyRunTest(unittest.TestCase):
             self.assertEqual(len(self.cards()), 5)
             self.run_once()
         self.assertEqual(len(self.cards()), 7)
-        self.assertEqual(len({c.split("\n")[0] for c in self.cards()}), 7)
+        self.assertEqual(len(set(self.card_titles())), 7)
 
     def test_unfinished_seeding_never_posts_old_reviews(self):
         self.posts = [tnd_post(i) for i in range(4)]

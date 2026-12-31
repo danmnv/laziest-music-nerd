@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from . import aoty_top, card, decade_tens, http, refresh, tnd, watch, youtube
 from .colors import EMOJI, color
 from .enrich import apply_album_data, archive_entry, enrich
-from .telegram import Telegram
+from .telegram import CoverRejected, Telegram
 
 DATA = Path(os.environ.get("DATA_DIR", "data"))
 MODE = os.environ.get("MODE", "run")
@@ -48,25 +48,40 @@ def save(name, obj):
 
 
 def send_card(tg, chat_id, r):
-    text = card.caption(r)
     kb = card.buttons(r, with_callbacks=os.environ.get("WORKER_LIVE") == "1")
-    for url in r.get("covers", []):
-        try:
-            data = http.get_bytes(url)
-        except Exception as ex:  # cover host is down or slow: try the next cover
-            print(f"cover download failed ({type(ex).__name__}), trying next")
-            continue
-        try:
-            return tg.send_photo_file(chat_id, data, text, kb)
-        except RuntimeError as ex:
-            # Telegram answered with an error, so nothing was posted and another cover is safe to try.
-            # A timeout is different (the post may be out already) and is raised, not retried.
-            print(f"Telegram rejected the cover ({str(ex)[:200]}), trying next")
-    return tg.send_message(chat_id, text, kb)
+    return _rich_card(tg, chat_id, r, kb)
+
+
+def _rich_card(tg, chat_id, r, kb, message_id=None):
+    body = card.rich_html(r)
+    saved = r.get("tg_cover") if message_id is not None else None
+    if not saved or r.get("new_cover"):
+        for url in r.get("covers") or []:
+            try:
+                data = http.get_bytes(url)
+            except Exception as ex:
+                print(f"cover download failed ({type(ex).__name__}), trying next")
+                continue
+            try:
+                msg = tg.rich(chat_id, body, kb, cover=data, message_id=message_id)
+            except CoverRejected:
+                print("Telegram refused the upload, trying next cover")
+                continue
+            if msg:
+                blocks = msg.get("rich_message", {}).get("blocks", [])
+                sizes = next((b["photo"] for b in blocks if b.get("type") == "photo"), [])
+                # Reuse the actual uploaded image even if the original host goes offline.
+                r["tg_cover"] = sizes[-1]["file_id"] if sizes else url
+            r.pop("new_cover", None)
+            return msg
+    # Keep the previous image if a replacement is unavailable.
+    return tg.rich(chat_id, body, kb, cover=saved, message_id=message_id)
 
 
 def edit_card(tg, chat_id, r, kb):
-    """Edit a posted card in place: the caption of a photo post, or the text of a post that went out without a cover."""
+    """Edit in place, retaining support for the legacy photo/text restyle tool."""
+    if r.get("tg_kind") == "rich":
+        return _rich_card(tg, chat_id, r, kb, r["tg_channel_msg"])
     text = card.caption(r)
     if r.get("tg_kind") != "text" and r.get("new_cover"):
         # the post went out with a wrong cover (a single's, links.fits; set by hand in reviews.json): the first of
@@ -123,7 +138,7 @@ def refresh_cards(reviews, posts, archive, tg, channel, started):
             r.pop("brief_pending", None)  # written, or the last try: the card stops promising it
         if r.get("tg_channel_msg") and same_layout and (r.get("new_cover") or refresh.shown(r, wl) != r.get("tg_shown")):
             if not tg:
-                print("---- edit ----\n" + card.caption(r))
+                print("---- edit ----\n" + card.rich_html(r))
             else:
                 try:
                     edit_card(tg, channel, r, card.buttons(r, with_callbacks=wl))
@@ -353,11 +368,11 @@ def main():
                     print(f"posting {rev['id']} failed: {failed}")
                     break
                 r["tg_channel_msg"] = msg["message_id"]
-                r["tg_kind"] = "photo" if msg.get("photo") else "text"
+                r["tg_kind"] = "rich"
                 r["tg_shown"] = refresh.shown(r, os.environ.get("WORKER_LIVE") == "1")
                 r["card_v"] = card.CARD_V  # the layout it went out with: an older one is never edited (refresh_cards)
             else:
-                print("----\n" + card.caption(r) + "\n" + json.dumps(card.buttons(r), ensure_ascii=False))
+                print("----\n" + card.rich_html(r) + "\n" + json.dumps(card.buttons(r), ensure_ascii=False))
         r["refreshed"] = refresh.passed_stages(r)  # just looked up: a stage already behind it is not repeated
         reviews.append(r)
         done += 1

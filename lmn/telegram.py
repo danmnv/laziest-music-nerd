@@ -6,6 +6,10 @@ import urllib.error
 from . import http
 
 
+class CoverRejected(RuntimeError):
+    """Telegram explicitly refused a request containing a cover."""
+
+
 class Telegram:
     def __init__(self, token=None):
         self.token = token or os.environ["TELEGRAM_BOT_TOKEN"].strip()
@@ -28,12 +32,31 @@ class Telegram:
         return self.call("sendPhoto", chat_id=chat_id, photo=photo, caption=caption,
                          parse_mode="HTML", reply_markup=_markup(buttons))
 
-    def send_photo_file(self, chat_id, data, caption, buttons=None):
-        """Upload image bytes (multipart), so Telegram never has to fetch a slow third-party URL itself."""
+    def rich(self, chat_id, html, buttons, *, cover=None, message_id=None):
+        """Send or update one rich card. A cover is uploaded bytes or a saved Telegram file ID."""
+        method = "sendRichMessage" if message_id is None else "editMessageText"
+        rich = {"html": html}
+        if cover:
+            rich["html"] = '<img src="tg://photo?id=cover"/>' + html
+            photo = "attach://photo" if isinstance(cover, bytes) else cover
+            rich["media"] = [{"id": "cover", "media": {"type": "photo", "media": photo}}]
+        try:
+            if isinstance(cover, bytes):
+                return self._upload(method, chat_id, message_id, rich, buttons, cover)
+            return self.call(method, chat_id=chat_id, message_id=message_id,
+                             rich_message=rich, reply_markup=_markup(buttons))
+        except RuntimeError as exc:
+            if message_id is not None and "message is not modified" in str(exc):
+                return None
+            raise
+
+    def _upload(self, method, chat_id, message_id, rich, buttons, data):
         import uuid
         import urllib.request
         boundary = uuid.uuid4().hex
-        fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
+        fields = {"chat_id": str(chat_id), "rich_message": json.dumps(rich)}
+        if message_id is not None:
+            fields["message_id"] = str(message_id)
         if buttons:
             fields["reply_markup"] = json.dumps(_markup(buttons))
         body = b""
@@ -41,13 +64,15 @@ class Telegram:
             body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
         body += f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="cover.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
         body += data + f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/sendPhoto", data=body,
+        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=body,
                                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 res = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"Telegram sendPhoto failed: {e.read()[:300]!r}") from None
+            # Never try another send on a timeout, server error or rate limit.
+            error = CoverRejected if e.code == 400 else RuntimeError
+            raise error(f"Telegram {method} failed: {e.read()[:300]!r}") from None
         return res["result"]
 
     def send_message(self, chat_id, text, buttons=None, silent=False):

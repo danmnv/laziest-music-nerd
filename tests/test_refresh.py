@@ -131,6 +131,8 @@ class HourlyRefreshTest(unittest.TestCase):
         return [e for e in self.edits() if "Последние 30 обзоров" not in e[1]]
 
     def test_card_found_late_waits_for_the_next_stage_then_gets_what_was_missing(self):
+        self.assertEqual(self.saved()["tg_kind"], "rich")
+        self.assertEqual(self.saved()["card_v"], 3)
         self.assertEqual(self.saved()["refreshed"], ["1d", "8h", "2h"])
         self.assertEqual(self.saved()["brief_pending"], 1)
         self.enrich = later_enrich
@@ -170,7 +172,7 @@ class HourlyRefreshTest(unittest.TestCase):
     def test_a_post_with_an_older_layout_is_not_edited(self):
         # owner, 2026-11-08: «уже опубликованные в канале не надо переписывать»; what is found still goes to the site
         self.enrich = later_enrich
-        self.age(80, card_v=1)
+        self.age(80, card_v=2, tg_kind="photo")
         check.main()
         self.assertEqual(self.card_edits(), [])
         self.assertEqual(self.saved()["ai"]["brief"], "Бриф из видео.")

@@ -116,5 +116,6 @@ def fill(r, fresh):
 
 def shown(r, with_callbacks):
     """A fingerprint of the card as it would be posted now, to tell whether the channel post is out of date."""
-    raw = json.dumps([card.caption(r), card.buttons(r, with_callbacks=with_callbacks)], ensure_ascii=False)
+    body = card.rich_html(r) if r.get("tg_kind") == "rich" else card.caption(r)
+    raw = json.dumps([body, card.buttons(r, with_callbacks=with_callbacks)], ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
