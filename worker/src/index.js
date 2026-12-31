@@ -2,6 +2,7 @@
 // Handles Telegram button presses and /start, site login (Telegram Login Widget), personal marks,
 // following artists, and a daily cron for "later" reminders. Personal marks are visible only to their owner.
 
+import { albumLinks, esc, linkItems, MESSAGE_LIMIT, renderCard, tgLen } from "./album-card.mjs";
 import { applyPress } from "./press.mjs";
 import { isDigestSunday } from "./digest.mjs";
 import { nameKey, followMatches } from "./follow.mjs";
@@ -28,8 +29,6 @@ import { ACTIONS_CRON, runActionsCron } from "./actions-cron.mjs";
 const STATUS_LABEL = { later: "⏳ послушать потом", done: "✓ прослушано", nope: "✗ не понравилось" };
 const STATUS_ICON = { later: " ⏳", done: " ✓", nope: " ✗" };
 const LIST_HEAD = "<b>Последние 30 обзоров Фантано</b>\n\n"; // the channel's pinned list (lmn/card.py LIST_HEAD)
-const MESSAGE_LIMIT = 4096;
-const CAPTION_LIMIT = 1024; // a photo's caption
 const FANTANO_ARTISTS = new Map([
   ["drake", "Drake"],
   ["taylor_swift", "Taylor Swift"],
@@ -801,12 +800,6 @@ async function reviews(env) {
   return list;
 }
 
-// Length as Telegram counts it for the 4096 limit: visible text after HTML parsing (tags and link URLs don't count),
-// in UTF-16 units, which is what a JS string's length already is.
-function tgLen(html) {
-  return html.replace(/<[^>]+>/g, "").replace(/&(?:[a-z]+|#\d+);/gi, "x").length;
-}
-
 // Above the channel's pinned list: a short welcome and how the channel and the bot work (lmn/card.py pin_intro)
 function pinIntro(env) {
   const bot = env.BOT_USERNAME;
@@ -931,14 +924,6 @@ async function moveDupMarks(env, budget) {
 const good = (a) => !a.guest && (a.classic || (a.score != null && a.score >= 8)) && a.artist_name && a.album;
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
-// Our own site's page for the album, a line right under the links, worded so it can't be taken for the artist's or the
-// album's site (owner, 2026-11-02) and set apart by 🌐 rather than a blank line (owner, 2026-11-03), as on the channel's
-// card (lmn/card.py SITE_MARK). Empty while the site is off.
-function siteLine(env, r) {
-  return env.SITE_URL && env.SITE_LIVE === "1" && r.id
-    ? `\n🌐 <a href="${env.SITE_URL}/r/${encodeURIComponent(r.id)}.html">На нашем сайте</a>` : ""; // shorter (owner, 2026-11-08)
-}
-
 // The album in Deezer's search. Plain words first: Deezer's field search (artist:"…" album:"…") answers nothing for
 // many albums it has (checked from Actions 2026-11-02: Taylor Swift "The Life of a Showgirl", Angine de Poitrine "Vol.
 // II", Ghost "Skeletá"), so it is only the second try. Fantano's "Self-Titled" is the artist's name there; a review of
@@ -958,13 +943,17 @@ async function deezerHit(artist, album, epOnly = false, exact = false) {
   return null;
 }
 
+function deezerTracks(album) {
+  return (album.tracks?.data || []).map((t) => ({ title: t.title, sec: t.duration || null }));
+}
+
 // The Deezer album, checked against the names (deezer.mjs pickAlbum): cover, track count, length and the tracklist.
 async function deezerAlbum(artist, album, epOnly = false, exact = false) {
   try {
     const hit = await deezerHit(artist, album, epOnly, exact);
     if (!hit) return null;
     const full = await fetch(`https://api.deezer.com/album/${hit.id}`).then((x) => (x.ok ? x.json() : {})).catch(() => ({}));
-    const list = ((full.tracks && full.tracks.data) || []).map((t) => ({ title: t.title, sec: t.duration || null }));
+    const list = deezerTracks(full);
     return { id: hit.id, artistId: hit.artist.id || null, cover: hit.cover_xl || hit.cover_big || null, link: hit.link, tracks: hit.nb_tracks || null, list,
              minutes: full.duration ? Math.round(full.duration / 60) : null,
              genres: ((full.genres && full.genres.data) || []).map((g) => g.name),
@@ -1031,19 +1020,6 @@ function appleSearch(term) {
     headers: { "User-Agent": UA, Accept: "application/json" },
     cf: { cacheTtlByStatus: { "200-299": 86400, "400-599": 0 } }, // a refusal (rate limit) isn't kept for a day
   });
-}
-
-// The streaming links of a card (owner, 2026-11-02): YouTube Music, Apple Music (when the album is found), SoundCloud, then Bandcamp
-// when a page is known; no Google search in its place (owner, 2026-11-08). SoundCloud has no open API: its search, or the
-// album's page from the owner's music-database table (lmn/aoty_top.py).
-function listenLinks(q, ytm, apple, bandcamp, sc) {
-  return [
-    ytm ? ["YouTube Music", ytm] : ["искать в YouTube Music", `https://music.youtube.com/search?q=${q}`],
-    // only the album itself: Music on a Mac opens a search link but drops the query (owner, 2026-11-02)
-    ...(apple ? [["Apple Music", apple]] : []),
-    sc ? ["SoundCloud", sc] : ["искать в SoundCloud", `https://soundcloud.com/search?q=${q}`],
-    ...(bandcamp ? [bandcamp] : []),
-  ];
 }
 
 async function deezerJson(path) {
@@ -1294,8 +1270,8 @@ async function sendMbAlbum(env, uid, id, msg) {
     const x = fromListButton(msg, `mb:${id}`);
     if (!x) return tg(env, "sendMessage", { chat_id: uid, text: "MusicBrainz сейчас не отвечает, попробуй через минуту." });
     const dz = await deezerAlbum(x.artist, x.title, x.kind === "EP");
-    return sendUnreviewed(env, uid, { ...x, key: id, genres: dz ? dz.genres : [], tracks: dz && dz.tracks, minutes: dz && dz.minutes,
-      cover: dz && dz.cover, link: dz && dz.link });
+    return sendUnreviewed(env, uid, { ...x, key: id, genres: dz?.genres || [], tracks: dz?.tracks, list: dz?.list, minutes: dz?.minutes,
+      cover: dz?.cover, link: dz?.link });
   }
   const artist = ((g["artist-credit"] || [])[0] || {}).name || "";
   const dz = await deezerAlbum(artist, g.title, g["primary-type"] === "EP");
@@ -1303,7 +1279,7 @@ async function sendMbAlbum(env, uid, id, msg) {
   const kind = second.length ? (KIND_RU[second[0]] || second[0].toLowerCase()) : g["primary-type"] === "EP" ? "EP" : "";
   return sendUnreviewed(env, uid, {
     key: id, artist, title: g.title, year: String(g["first-release-date"] || "").slice(0, 4), kind,
-    genres: dz ? dz.genres : [], tracks: dz && dz.tracks, minutes: dz && dz.minutes, cover: dz && dz.cover, link: dz && dz.link,
+    genres: dz?.genres || [], tracks: dz?.tracks, list: dz?.list, minutes: dz?.minutes, cover: dz?.cover, link: dz?.link,
   });
 }
 
@@ -1338,7 +1314,7 @@ async function sendWikiAlbum(env, uid, id, msg, data) {
   }
   const dz = await deezerAlbum(x.artist, x.title, x.kind === "EP");
   return sendUnreviewed(env, uid, { ...x, key: id, genres: dz?.genres || [],
-    tracks: dz?.tracks, minutes: dz?.minutes, cover: dz?.cover, link: dz?.link });
+    tracks: dz?.tracks, list: dz?.list, minutes: dz?.minutes, cover: dz?.cover, link: dz?.link });
 }
 
 // A card for an album without Fantano's review: cover, year, length, critics from Wikipedia, where to listen.
@@ -1350,7 +1326,7 @@ async function sendDeezerAlbum(env, uid, id) {
   return sendUnreviewed(env, uid, {
     key: `dz${d.id}`, artist: d.artist ? d.artist.name : "", title: d.title, year: /^\d{4}/.test(d.release_date || "") ? d.release_date.slice(0, 4) : "",
     kind: d.record_type === "ep" ? "EP" : "", genres: ((d.genres && d.genres.data) || []).map((g) => g.name),
-    tracks: d.nb_tracks, minutes: d.duration ? Math.round(d.duration / 60) : null, cover: d.cover_xl || d.cover_big, link: d.link,
+    tracks: d.nb_tracks, list: deezerTracks(d), minutes: d.duration ? Math.round(d.duration / 60) : null, cover: d.cover_xl || d.cover_big, link: d.link,
   });
 }
 
@@ -1470,12 +1446,23 @@ function artistButton(id) {
   return { text: "💿 Альбомы артиста", callback_data: `da:${id}` };
 }
 
-async function sendCard(env, uid, { text, reply_markup, cover }, signal) {
+async function sendCard(env, uid, card, signal) {
+  const { cover, reply_markup } = card;
+  const html = renderCard(card);
+  const send = (rich_message) => tg(env, "sendRichMessage", { chat_id: uid, rich_message, reply_markup }, signal);
+  // Only a definite rejection permits another send. A lost response may mean the card already arrived.
+  const rejected = (r) => r.ok === false && r.error_code === 400;
   if (cover) {
-    const r = await tg(env, "sendPhoto", { chat_id: uid, photo: cover, caption: text, parse_mode: "HTML", reply_markup }, signal);
-    if (r.ok || (signal && (r.ok !== false || r.error_code !== 400))) return r;
+    const r = await send({
+      html: '<img src="tg://photo?id=cover"/>' + html,
+      media: [{ id: "cover", media: { type: "photo", media: cover } }],
+    });
+    if (!rejected(r)) return r;
   }
-  return tg(env, "sendMessage", { chat_id: uid, text, parse_mode: "HTML", reply_markup, link_preview_options: { is_disabled: true } }, signal);
+  const r = await send({ html });
+  if (!rejected(r)) return r;
+  return tg(env, "sendMessage", { chat_id: uid, text: renderCard(card, false), parse_mode: "HTML",
+    reply_markup, link_preview_options: { is_disabled: true } }, signal);
 }
 
 // The card of an album without Fantano's review. x.fresh: the release date of a just-released album (watchReleases).
@@ -1506,14 +1493,11 @@ async function unreviewedCard(env, x, arch, { edition, sharedTitle = false, revi
     `<b>${esc(x.artist)} — ${esc(x.title)}</b>${year ? ` (${year})` : ""}\n${status}${facts ? " · " + esc(facts) : ""}${criticsText(rt) ? "\n" + criticsText(rt) : ""}`;
   const q = encodeURIComponent(`${x.artist} ${x.title}`);
   const known = arch.find((a) => k ? artistKey(a) === k : fullName(a.artist_name) === fullName(x.artist));
-  const linkLine = linkItems([
-    ...listenLinks(q, null, apple, bandcampLink({ bandcamp: top.bc }, x.artist, x.title), top.sc),
-    ...(x.deezer ? [["Deezer", x.deezer]] : []),
-    ["AOTY", edition?.p ? `https://www.albumoftheyear.org${edition.p}` : `https://www.albumoftheyear.org/search/?q=${q}`],
-  ]);
-  // the tracklist as on a review's card; what doesn't fit a photo's caption is cut («… ещё N», no link: no review id)
-  const text = withTracklist(head, list, [], x.cover ? CAPTION_LIMIT : MESSAGE_LIMIT, linkLine);
-  const rows = []; // only actions: the links are in the text
+  const links = albumLinks({
+    q, apple, bandcamp: bandcampLink(top.bc), soundcloud: top.sc, deezer: x.deezer || x.link,
+    aoty: edition?.p ? `https://www.albumoftheyear.org${edition.p}` : null,
+  });
+  const rows = [];
   if (x.key) {
     // remembered so that "⏳ Послушать потом", "♥ Понравившееся", the reminder and "▶ Отрывки" know what this ID is
     await env.DB.prepare("INSERT INTO unreviewed (id, artist_name, album, year) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET artist_name=excluded.artist_name, album=excluded.album, year=excluded.year")
@@ -1526,24 +1510,15 @@ async function unreviewedCard(env, x, arch, { edition, sharedTitle = false, revi
     // an artist Fantano never reviewed: their discography is still available from the album card.
     rows.push([{ text: "💿 Альбомы артиста", callback_data: `ua:${x.key}` }]);
   }
-  return { text, reply_markup: { inline_keyboard: rows }, cover: x.cover };
+  return { body: head, lines: trackLines(list, []), links, reply_markup: { inline_keyboard: rows }, cover: x.cover };
 }
 
-// The card's links as one line of text (owner, 2026-11-02: buttons in the bot only for actions). A search stands in
-// where the address isn't known and says so ("искать …"). Album of the Year: a link to its search only, nothing is
-// fetched from AOTY. Bandcamp: the album's page when lmn/bandcamp.py or Fantano's "Listen:" (rt.bc) found it, the
-// artist's page labelled as such, else nothing (listenLinks puts Google's search there); there is no Bandcamp API.
-function bandcampLink(links, artist, album, fromVideo) {
-  const bc = links && links.bandcamp;
+// Artist pages are labelled separately. A generic Bandcamp search is not an album link.
+function bandcampLink(bc, fromVideo) {
   const label = (u) => (/^https?:\/\/[a-z0-9-]+\.bandcamp\.com\/?$/i.test(u) ? "Bandcamp артиста" : "Bandcamp");
   if (bc && !bc.includes("bandcamp.com/search")) return [label(bc), bc];
   if (fromVideo && /^https:\/\/([a-z0-9-]+\.)?bandcamp\.com\//i.test(fromVideo)) return [label(fromVideo), fromVideo];
   return null; // no page known: no Bandcamp link
-}
-
-// no «Ссылки:» word (owner, 2026-11-08: their colour says they are links)
-function linkItems(items) {
-  return items.map(([t, u]) => `<a href="${esc(u).replace(/"/g, "&quot;")}">${esc(t)}</a>`).join(" · ");
 }
 
 // A full card for one review, as in the channel: cover, score, genres, length, links, marks and "🔔".
@@ -1564,7 +1539,9 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   // last: Apple often refuses the Worker (429, its address is shared with other Cloudflare sites)
   const apple = links.apple || rt?.apple || saved?.apple || (!saved?.deezer && await appleAlbum(r.artist_name, r.album));
   const savedCovers = full?.covers || [];
-  const cover = savedCovers.find((url) => url !== full?.thumb) || al?.cv || saved?.cover || dz?.cover || savedCovers[0];
+  // A channel image can be the video thumbnail. Prefer verified album art when that was the only source.
+  const artwork = savedCovers.find((url) => url !== full?.thumb);
+  const cover = (artwork && (full.tg_cover || artwork)) || al?.cv || saved?.cover || dz?.cover || full?.tg_cover || savedCovers[0];
   const list = full?.tracks?.length ? full.tracks : al?.t?.length ? catalogueTracks(al) : saved?.list?.length ? saved.list : dz?.list || [];
   const tracks = full?.tracks?.length || al?.t?.length || saved?.list?.length || dz?.tracks;
   const minutes = full?.duration_min || al?.min || dz?.minutes;
@@ -1616,23 +1593,16 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
   const head = (intro ? intro + "\n\n" : "") + `<b>${esc(r.artist_name)} — ${esc(title)}</b>${year ? ` (${year})` : ""}\n${score}${facts ? " · " + esc(facts) : ""}${again}`;
   const q = encodeURIComponent(`${r.artist_name} ${opts.title || r.album}`);
   const vid = r.video_id || (rt && rt.video_id); // most archive reviews have it only in rt (lmn/notes.py: the video's page)
-  const linkLine = linkItems([
-    ...(episodeEntry ? [] : [vid ? ["Видеообзор", `https://youtu.be/${vid}`] : ["Обзор", r.url]]),
-    // no «Все платформы» (album.link) in the bot: the owner didn't like how it reads or what it opens (2026-11-02); the site keeps it
-    ...listenLinks(q, links.youtube_album, apple, bandcampLink(links, r.artist_name, r.album, rt && rt.bc), rt && rt.sc),
-    ...(saved?.deezer ? [["Deezer", saved.deezer]] : []),
-    ["AOTY", `https://www.albumoftheyear.org/search/?q=${q}`],
-    // no «любимые треки на сайте» (owner, 2026-11-02: services instead); the site keeps the player
-  ]) + siteLine(env, r);
+  const navigation = albumLinks({
+    q, guest: r.guest, video: episodeEntry ? null : vid, review: episodeEntry ? null : r.url,
+    site: env.SITE_URL && env.SITE_LIVE === "1" && r.id ? `${env.SITE_URL}/r/${encodeURIComponent(r.id)}.html` : null,
+    youtube: links.youtube_album, youtubeSearch: links.ytmusic, apple, soundcloud: links.soundcloud || rt?.sc,
+    bandcamp: bandcampLink(links.bandcamp, rt?.bc), deezer: saved?.deezer || dz?.link,
+  });
   const paras = [head, about, criticsText(rt).trim(),
     moods.length ? `<b>Вайб для:</b> ${esc(moods.map(vibe).join(" / "))} <i>(догадка ИИ, поправь кнопками)</i>` : ""];
   const base = paras.filter(Boolean).join("\n\n");
-  // a photo's caption takes 1024 characters: when even the text without a tracklist is longer, the card is a message
-  // (4096, the whole tracklist) with the cover as its link preview above the text
-  const asPhoto = cover && tgLen(base + "\n\n" + linkLine) <= CAPTION_LIMIT;
-  const more = `https://t.me/${env.BOT_USERNAME}?start=t_${r.id}`; // «… ещё N» sends the whole tracklist (sendTracklist)
-  const text = withTracklist(base, list, fav, asPhoto ? CAPTION_LIMIT : MESSAGE_LIMIT, linkLine, more);
-  // only actions (owner, 2026-11-02); the links are the text's last line
+  const more = startLink(env, `t:${r.id}`);
   const liked = await isLiked(env, uid, r.id);
   const reply_markup = { inline_keyboard: [
     ...(opts.queue ? queueRows(r.id, liked, opts.queue) : MARK_ROWS(r.id, liked)),
@@ -1643,32 +1613,7 @@ async function sendAlbum(env, uid, a, intro, opts = {}) {
     ...moods.map((m) => [{ text: `для ${vibe(m)}: да`, callback_data: `w:${r.id}:${MOODS.indexOf(m)}:y` }, { text: "нет", callback_data: `w:${r.id}:${MOODS.indexOf(m)}:n` }]),
     [{ text: moods.length ? "Вайб: другое" : "✨ Вайб для чего?", callback_data: `mq:${r.id}` }],
   ] };
-  if (asPhoto) {
-    const d = await tg(env, "sendPhoto", { chat_id: uid, photo: cover, caption: text, parse_mode: "HTML", reply_markup });
-    if (d.ok) return d;
-  }
-  const preview = cover ? { url: cover, prefer_large_media: true, show_above_text: true } : { is_disabled: true };
-  return tg(env, "sendMessage", { chat_id: uid, text: asPhoto ? withTracklist(base, list, fav, MESSAGE_LIMIT, linkLine, more) : text,
-    parse_mode: "HTML", reply_markup, link_preview_options: preview });
-}
-
-// The card's text with the tracklist folded at the end (an expandable quote, as in the channel's card), ★ on Fantano's
-// favourites. Lines go from the end while it is too long for the message; then the whole tracklist.
-function withTracklist(text, list, fav, limit, tail = "", moreUrl = null) {
-  // the links, under the tracklist (owner, 2026-11-02). The quote stands out by itself, so no blank lines around it
-  // (owner, 2026-11-02); without a tracklist the links are a paragraph of their own
-  const end = tail ? "\n\n" + tail : "";
-  if (!list.length) return text + end;
-  const lines = trackLines(list, fav);
-  const legend = lines.some((l) => l.endsWith("★")) ? " (★ — любимые у Фантано)" : "";
-  for (let k = lines.length; k > 0; k--) {
-    // what didn't fit: a link to the whole tracklist in this chat (owner, 2026-11-08)
-    const rest = `… ещё ${lines.length - k}`;
-    const shown = lines.slice(0, k).concat(k < lines.length ? [moreUrl ? `<a href="${esc(moreUrl)}">${rest}</a>` : rest] : []);
-    const out = `${text}\n<blockquote expandable><b>Треклист</b>${legend}\n${shown.join("\n")}</blockquote>${tail ? "\n" + tail : ""}`;
-    if (tgLen(out) <= limit) return out;
-  }
-  return text + end;
+  return sendCard(env, uid, { body: base, lines: trackLines(list, fav), links: navigation, more, cover, reply_markup });
 }
 
 function trackLines(list, fav) {
@@ -2330,12 +2275,12 @@ async function tellNewReleases(env, budget) {
     const ep = d.record_type === "ep";
     const card = await unreviewedCard(env, {
       key: `dz${d.id}`, artist: (d.artist && d.artist.name) || n.artist_name, title: d.title, year: "", kind: ep ? "EP" : "",
-      genres: ((d.genres && d.genres.data) || []).map((g) => g.name), tracks: d.nb_tracks, minutes: d.duration ? Math.round(d.duration / 60) : null,
-      cover: d.cover_xl || d.cover_big, fresh: n.release_date,
+      genres: ((d.genres && d.genres.data) || []).map((g) => g.name), tracks: d.nb_tracks, list: deezerTracks(d), minutes: d.duration ? Math.round(d.duration / 60) : null,
+      cover: d.cover_xl || d.cover_big, link: d.link, fresh: n.release_date,
       intro: `🔔 Новый ${ep ? "EP" : "альбом"} артиста, за которым ты следишь`,
     }, arch);
     for (const target of due) {
-      // Photo, fallback text (including a possible plain-emoji retry), claim and final state.
+      // Rich card with cover, without cover, fallback text, claim and final state.
       if (budget.throttled || budget.left < 5) return;
       await deliverFollow(env, target, rid, budget, 3, (signal) => sendCard(env, target.user_id, card, signal));
     }
@@ -2620,10 +2565,6 @@ function cors(env, resp) {
   h.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
   h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   return new Response(resp.body, { status: resp.status, headers: h });
-}
-
-function esc(s) {
-  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function now() {

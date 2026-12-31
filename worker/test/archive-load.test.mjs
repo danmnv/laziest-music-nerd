@@ -168,7 +168,7 @@ test("a saved card fills missing tracks and replaces a video thumbnail from veri
   const thumb = "https://cover.example/video.jpg";
   const cover = "https://cover.example/album.jpg";
   const a = { ...review("pot", "Self-Titled (Gold)"), artist_name: "Band" };
-  const card = { ...a, thumb, covers: [thumb], links: {
+  const card = { ...a, thumb, covers: [thumb], tg_cover: "video-file-id", links: {
     apple: "https://music.apple.com/us/album/123",
     youtube_album: "https://www.youtube.com/playlist?list=original",
   } };
@@ -179,14 +179,14 @@ test("a saved card fills missing tracks and replaces a video thumbnail from veri
   };
 
   await search("/start a_pot");
-  const message = sent.find((msg) => msg.photo || msg.link_preview_options?.url);
-  assert.equal(message?.photo || message?.link_preview_options?.url, cover);
-  const caption = message?.caption || message?.text;
-  assert.match(caption, /Band — Band \(Gold\)/);
-  assert.match(caption, /Track one/);
-  assert.match(caption, /Track two/);
-  assert.ok(caption.includes(card.links.youtube_album));
-  assert.ok(caption.includes(card.links.apple));
+  const message = sent.find((msg) => msg.rich_message);
+  assert.equal(message.rich_message.media[0].media.media, cover);
+  const html = message.rich_message.html;
+  assert.match(html, /Band — Band \(Gold\)/);
+  assert.match(html, /Track one/);
+  assert.match(html, /Track two/);
+  assert.ok(html.includes(card.links.youtube_album));
+  assert.ok(html.includes(card.links.apple));
   assert.ok(!asked.some((name) => name.includes("q=")));
 
   await search("/start t_pot");
