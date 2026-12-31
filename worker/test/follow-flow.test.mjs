@@ -104,7 +104,7 @@ beforeEach(() => {
     if (String(url).startsWith("https://api.telegram.org/")) {
       const call = { method: String(url).split("/").pop(), ...JSON.parse(opts.body) };
       calls.push(call);
-      if (sendToTelegram && ["sendPhoto", "sendMessage", "editMessageText"].includes(call.method)) return sendToTelegram(call, opts.signal);
+      if (sendToTelegram && ["sendPhoto", "sendRichMessage", "sendMessage", "editMessageText"].includes(call.method)) return sendToTelegram(call, opts.signal);
       if (String(url).endsWith("/getChat")) return new Response(JSON.stringify({ ok: true, result: pinnedNow ? { pinned_message: { message_id: pinnedNow } } : {} }));
       return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + calls.length } }));
     }
@@ -235,6 +235,7 @@ beforeEach(() => {
     }
     if (String(url) === "https://api.deezer.com/album/30") {
       return new Response(JSON.stringify({ id: 30, title: "Wall of Eyes", artist: { name: "Radiohead" }, release_date: "2026-11-02", nb_tracks: 8,
+        tracks: { data: [{ title: "First & Last", duration: 98 }] },
         duration: 2700, record_type: "album", genres: { data: [{ name: "Alternative" }] }, cover_xl: "https://cdn/woe.jpg" }));
     }
     if (String(url).startsWith("https://api.deezer.com/album/20")) {
@@ -339,11 +340,16 @@ async function newReviews(reviews) {
 const card = (id, mbid = "H", msg = 123) => ({ id, artist_name: "HMLTD", mbid, album: "FANGS " + id, score: "🟡 5/10", msg });
 const answers = () => calls.filter((c) => c.method === "answerCallbackQuery");
 
-// The card's links line as [[text, url], …] (links are text, not buttons, since 2026-11-02; no «Ссылки:» word since
-// 2026-11-08): the last line made of links only, not our site's 🌐 line
+// Inspect the actual sendRichMessage payload. Read line breaks as newlines in prose assertions.
+function cardBody(c) {
+  assert.equal(c.method, "sendRichMessage");
+  return c.rich_message.html.replace(/^<img src="tg:\/\/photo\?id=cover"\/>/, "")
+    .replace(/^<p>/, "").replace("</p>", "").replaceAll("<br>", "\n");
+}
+
 function cardLinks(c) {
-  const line = (c.caption || c.text || "").split("\n").filter((l) => /^<a href=/.test(l)).at(-1) || "";
-  return [...line.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)].map((m) => [m[2], m[1].replace(/&amp;/g, "&")]);
+  return [...c.rich_message.html.matchAll(/<tg-button type="url"(?: style="\w+")? url="([^"]+)">([^<]+)<\/tg-button>/g)]
+    .map((m) => [m[2], m[1].replace(/&amp;/g, "&")]);
 }
 
 test("follow from a card, hear about the next review once, with a link to the channel post", async () => {
@@ -424,13 +430,25 @@ test("typing a name in the private chat searches Fantano's archive", async () =>
   assert.match(calls[0].text, /Не нашёл обзора Фантано/);
 });
 
-test("with the site up, the card's last line is our site's page, named as ours (owner, 2026-11-02)", async () => {
+test("the channel and bot use the same primary, direct and search rows", async () => {
   env.SITE_LIVE = "1";
   await say(OWNER, "kid a");
-  const c = calls.find((x) => x.method === "sendPhoto");
-  assert.match(c.caption, /^<b>Radiohead — Kid A<\/b>/); // the title itself is text: a link's text can't be copied
-  // apart from the links by a blank line: it read as one of them (owner, 2026-11-02)
-  assert.match(c.caption, /<\/blockquote>\n<a href=[^\n]+\n🌐 <a href="https:\/\/site\/r\/[^"]+\.html">На нашем сайте<\/a>$/);
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.match(cardBody(c), /^<b>Radiohead — Kid A<\/b>/); // the title itself is text: a link's text can't be copied
+  const { html, media } = c.rich_message;
+  assert.deepEqual(media, [{ id: "cover", media: { type: "photo", media: "https://cdn/kida.jpg" } }]);
+  assert.ok(html.startsWith('<img src="tg://photo?id=cover"/><p><b>Radiohead — Kid A</b>'));
+  assert.ok(html.includes("<br><br><b>Кто:</b>"));
+  assert.ok(html.includes("</p><blockquote expandable>"));
+  assert.ok(html.includes('</blockquote><tg-button-row align="center">'));
+  const rows = [...html.matchAll(/<tg-button-row align="center">(.*?)<\/tg-button-row>/g)].map(m => m[1]);
+  assert.deepEqual(rows.map(row => row.split("<tg-button ").length - 1), [2, 3, 3]);
+  assert.equal(rows[0], '<tg-button type="url" style="primary" url="https://youtu.be/kidavideo01">▶️ Обзор Фантано</tg-button>' +
+    '<tg-button type="url" style="primary" url="https://site/r/k.html">🌐 На нашем сайте</tg-button>');
+  assert.equal(rows[1].match(/style="success"/g).length, 3);
+  assert.equal(rows[2].match(/🔎 /g).length, 3);
+  assert.doesNotMatch(rows[2], /style=/);
+  assert.ok(c.reply_markup.inline_keyboard.flat().every(b => b.callback_data && !b.url));
 });
 
 test("10/10 search lists separate reviews, then each decade, with a CLASSIC list at the end", async () => {
@@ -473,7 +491,7 @@ test("10/10 search lists separate reviews, then each decade, with a CLASSIC list
 
   calls = [];
   await say(OWNER, "/start a_ten-abbey-road", isolatedWorker);
-  assert.match(calls.find((c) => c.method === "sendMessage").text, /The Beatles — Abbey Road/);
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")), /The Beatles — Abbey Road/);
 });
 
 test("the score list keeps working when the API refuses the pack or custom emoji are off", async () => {
@@ -508,50 +526,46 @@ test("a classic album links its episode from the score, followed by CLASSIC", as
     return fetch(url, opts);
   };
   await say(OWNER, "hounds of love", isolatedWorker);
-  const card = calls.find((c) => c.method === "sendPhoto");
+  const card = calls.find((c) => c.method === "sendRichMessage");
   assert.ok(card);
-  assert.match(card.caption, /^<b>Kate Bush — Hounds of Love<\/b> \(1985\)/);
-  assert.equal(card.caption.split("\n")[1], `🟢 <a href="${HOUNDS_EPISODE}">10/10</a> · CLASSIC`);
-  assert.equal(card.caption.split(HOUNDS_EPISODE).length, 2);
-  assert.ok(card.caption.includes('<a href="https://youtu.be/wuE3plpz5Ho">Видеообзор</a>'));
-  assert.match(card.caption, /<b>Обзор:<\/b> Пересказ отдельного обзора\./);
+  assert.match(cardBody(card), /^<b>Kate Bush — Hounds of Love<\/b> \(1985\)/);
+  assert.equal(cardBody(card).split("\n")[1], `🟢 <a href="${HOUNDS_EPISODE}">10/10</a> · CLASSIC`);
+  assert.equal(cardBody(card).split(HOUNDS_EPISODE).length, 2);
+  assert.deepEqual(cardLinks(card)[0], ["▶️ Обзор Фантано", "https://youtu.be/wuE3plpz5Ho"]);
+  assert.match(cardBody(card), /<b>Обзор:<\/b> Пересказ отдельного обзора\./);
 });
 
 test("one hit is sent as a full card: cover, length, links, marks and follow", async () => {
   await say(OWNER, "kid a");
-  const c = calls.find((x) => x.method === "sendPhoto");
-  assert.equal(c.photo, "https://cdn/kida.jpg");
-  assert.match(c.caption, /<b>Radiohead — Kid A<\/b> \(2000\)\n🟢 10\/10 · art rock · 10 треков · 50 мин · 2-й из 2 обзоров артиста\n\n<b>Кто:<\/b> британская рок-группа, четвёртый альбом\n<b>Обзор:<\/b> Radiohead уходят в электронику\.\n/);
-  assert.doesNotMatch(c.caption, /Not shown/); // the archive's brief (lmn/briefs.py) replaces Fantano's line
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.equal(c.rich_message.media[0].media.media, "https://cdn/kida.jpg");
+  assert.match(cardBody(c), /<b>Radiohead — Kid A<\/b> \(2000\)\n🟢 10\/10 · art rock · 10 треков · 50 мин · 2-й из 2 обзоров артиста\n\n<b>Кто:<\/b> британская рок-группа, четвёртый альбом\n<b>Обзор:<\/b> Radiohead уходят в электронику\.\n/);
+  assert.doesNotMatch(cardBody(c), /Not shown/); // the archive's brief (lmn/briefs.py) replaces Fantano's line
   // paragraphs: title and score, Fantano's words, the critics, when to listen (owner, 2026-11-01: one block read as glued)
-  assert.match(c.caption, /электронику\.\n\n<b>Критики:<\/b> Metacritic 91 · Pitchfork 10\/10\nЧарты и продажи: US #1 · UK #1\n\n<b>Вайб для:<\/b>/);
-  // the tracklist folded at the end, as in the channel's card
-  // the tracklist folded, as in the channel's card, and the links under it (owner, 2026-11-02)
-  // the quote stands out by itself: no blank lines around it (owner, 2026-11-02)
-  assert.match(c.caption, /[^\n]\n<blockquote expandable><b>Треклист<\/b>\n1\. Everything in Its Right Place 4:11\n2\. Kid A 4:44<\/blockquote>\n<a href=[^\n]+$/);
+  assert.match(cardBody(c), /электронику\.\n\n<b>Критики:<\/b> Metacritic 91 · Pitchfork 10\/10\nЧарты и продажи: US #1 · UK #1\n\n<b>Вайб для:<\/b>/);
+  assert.match(cardBody(c), /<blockquote expandable><b>Треклист<\/b>\n1\. Everything in Its Right Place 4:11\n2\. Kid A 4:44<\/blockquote><tg-button-row/);
   const btns = c.reply_markup.inline_keyboard.flat();
-  // only actions are buttons; the links are the text's last line, under the tracklist (owner, 2026-11-02)
+  // Personal actions remain on the keyboard below the message.
   assert.ok(btns.every((b) => !b.url));
   const links = cardLinks(c);
   // the archive has no video id for it, the site's per-review file has (from the video's page)
-  assert.deepEqual(links[0], ["Видеообзор", "https://youtu.be/kidavideo01"]);
+  assert.deepEqual(links[0], ["▶️ Обзор Фантано", "https://youtu.be/kidavideo01"]);
   assert.ok(!links.some(([t]) => t === "Все платформы" || /Google/.test(t))); // not in the bot (owner, 2026-11-02); the site keeps it
   assert.ok(links.some(([t, u]) => t === "Bandcamp" && u === "https://radiohead.bandcamp.com/album/kid-a")); // Fantano's "Listen:" link
-  assert.ok(links.some(([t, u]) => t === "искать в YouTube Music" && u === "https://music.youtube.com/search?q=Radiohead%20Kid%20A"));
+  assert.ok(links.some(([t, u]) => t === "🔎 YouTube Music" && u === "https://music.youtube.com/search?q=Radiohead%20Kid%20A"));
   // the exact album on Apple Music, not the single of the same name; SoundCloud only as a search
   assert.ok(links.some(([t, u]) => t === "Apple Music" && u === "https://music.apple.com/us/album/kid-a/1"));
-  assert.ok(links.some(([t, u]) => t === "искать в SoundCloud" && u === "https://soundcloud.com/search?q=Radiohead%20Kid%20A"));
-  assert.ok(!links.some(([t]) => t === "искать в Google")); // there is a Bandcamp page
+  assert.ok(links.some(([t, u]) => t === "🔎 SoundCloud" && u === "https://soundcloud.com/search?q=Radiohead%20Kid%20A"));
   // the archive brief's mood guess: the channel card's vote, «другое» opens all four
   // «Вайб для» instead of «Когда слушать» (owner, 2026-11-02); the stored words stay
   // «для работы за столом» and «фоном» are one: «фоном для работы»
-  assert.match(c.caption, /\n<b>Вайб для:<\/b> фона за работой <i>\(догадка ИИ, поправь кнопками\)<\/i>/);
+  assert.match(cardBody(c), /\n<b>Вайб для:<\/b> фона за работой <i>\(догадка ИИ, поправь кнопками\)<\/i>/);
   assert.ok(btns.some((b) => b.text === "для фона за работой: да" && b.callback_data === "w:k:14:y")); // MOODS index
   assert.ok(btns.some((b) => b.text === "Вайб: другое" && b.callback_data === "mq:k"));
   assert.ok(!btns.some((b) => b.text === "✨ Вайб для чего?"));
   await press(OWNER, "w:k:14:y");
   assert.deepEqual({ ...db.prepare("SELECT review_id, mood, vote FROM mood_votes").get() }, { review_id: "k", mood: "фоном для работы", vote: "y" });
-  assert.ok(links.some(([t, u]) => t === "AOTY" && u === "https://www.albumoftheyear.org/search/?q=Radiohead%20Kid%20A"));
+  assert.ok(links.some(([t, u]) => t === "🔎 AOTY" && u === "https://www.albumoftheyear.org/search/?q=Radiohead%20Kid%20A"));
   assert.ok(btns.some((b) => b.callback_data === "m:k:done"));
   assert.ok(btns.some((b) => b.callback_data === "f:k"));
   assert.ok(btns.some((b) => b.text === "💿 Альбомы артиста" && b.callback_data === "da:k"));
@@ -563,10 +577,10 @@ test("an edition year does not appear as the album year", async () => {
   rtYear = undefined;
   rtAl = { cv: "https://cdn/kida.jpg", y: "2017", t: [["Kid A", 284]] };
   await say(OWNER, "kid a");
-  const card = calls.find((x) => x.method === "sendPhoto");
-  assert.match(card.caption, /^<b>Radiohead — Kid A<\/b>\n/);
-  assert.notEqual(card.photo, null);
-  assert.doesNotMatch(card.caption, /2017/);
+  const card = calls.find((x) => x.method === "sendRichMessage");
+  assert.match(cardBody(card), /^<b>Radiohead — Kid A<\/b>\n/);
+  assert.notEqual(card.rich_message.media[0].media.media, null);
+  assert.doesNotMatch(cardBody(card), /2017/);
   calls = [];
   await say(OWNER, "/start t_k");
   const tracklist = calls.find((x) => x.method === "sendMessage");
@@ -578,19 +592,20 @@ test("an album Actions found no album for (or only a single) is not searched liv
   rtAl = { miss: 1 };
   await say(OWNER, "kid a");
   assert.ok(!fetched.some((u) => u.startsWith("https://api.deezer.com/")));
-  const c = calls.find((x) => x.method === "sendMessage" && /Radiohead — Kid A/.test(x.text));
-  assert.ok(c && !/Треклист/.test(c.text));
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.ok(c && !/Треклист|<img/.test(cardBody(c)) && !c.rich_message.media);
 });
 
-test("the album checked from Actions comes before Deezer's live search; a long tracklist links to all of it (owner, 2026-11-08)", async () => {
+test("the checked album includes all 60 tracks and old tracklist links keep working", async () => {
   rtAl = { cv: "https://caa/kida.jpg", y: "2000", min: 50, t: Array.from({ length: 60 }, (_, i) => [`Track number ${i + 1} with a long title`, 200]) };
   await say(OWNER, "kid a");
   assert.ok(!fetched.some((u) => u.startsWith("https://api.deezer.com/search/album"))); // no live search
-  const c = calls.find((x) => x.method === "sendPhoto");
-  assert.equal(c.photo, "https://caa/kida.jpg");
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.equal(c.rich_message.media[0].media.media, "https://caa/kida.jpg");
   // «Кто» and «Обзор» in one paragraph (owner, 2026-11-08)
-  assert.match(c.caption, /\n\n<b>Кто:<\/b> британская рок-группа, четвёртый альбом\n<b>Обзор:<\/b> Radiohead уходят/);
-  assert.match(c.caption, /\n<a href="https:\/\/t\.me\/bot\?start=t_k">… ещё \d+<\/a><\/blockquote>/);
+  assert.match(cardBody(c), /\n\n<b>Кто:<\/b> британская рок-группа, четвёртый альбом\n<b>Обзор:<\/b> Radiohead уходят/);
+  assert.match(cardBody(c), /\n60\. Track number 60 with a long title 3:20<\/blockquote>/);
+  assert.doesNotMatch(cardBody(c), /… ещё/);
   calls = [];
   await say(OWNER, "/start t_k"); // the link: the whole tracklist, nothing else
   const t = calls.find((x) => x.method === "sendMessage");
@@ -607,20 +622,21 @@ test("«💿 Альбомы артиста» from the channel opens the bot for 
   assert.ok(calls.some((x) => x.method === "sendMessage" && /^Radiohead — альбомы/.test(x.text || "")));
 });
 
-test("a card too long for a photo's caption is a message with the cover above and the whole tracklist", async () => {
+test("a long description and tracklist fit under the actual cover", async () => {
   longBrief = "Очень длинное описание. ".repeat(45); // ~1100 characters
   await say(OWNER, "kid a");
-  assert.ok(!calls.some((x) => x.method === "sendPhoto")); // not tried: it would fail
-  const c = calls.find((x) => x.method === "sendMessage" && /Kid A/.test(x.text));
-  assert.deepEqual(c.link_preview_options, { url: "https://cdn/kida.jpg", prefer_large_media: true, show_above_text: true });
-  assert.match(c.text, /1\. Everything in Its Right Place 4:11\n2\. Kid A 4:44<\/blockquote>\n<a href=[^\n]+$/);
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.equal(c.rich_message.media[0].media.media, "https://cdn/kida.jpg");
+  assert.ok(cardBody(c).includes(longBrief));
+  assert.match(cardBody(c), /1\. Everything in Its Right Place 4:11\n2\. Kid A 4:44<\/blockquote><tg-button-row/);
 });
 
-test("without a Deezer match the card is text, with the same links", async () => {
+test("without a cover the rich card keeps the review and searches", async () => {
   await press(OWNER, "a:x");
-  const c = calls.find((x) => x.method === "sendMessage" && /Obscure/.test(x.text));
-  assert.match(c.text, /⚪ без оценки · обзор 2011/);
-  assert.deepEqual(cardLinks(c).map(([t]) => t), ["Обзор", "искать в YouTube Music", "искать в SoundCloud", "AOTY"]);
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.match(cardBody(c), /⚪ без оценки · обзор 2011/);
+  assert.ok(!c.rich_message.media && !c.rich_message.html.includes("<img"));
+  assert.deepEqual(cardLinks(c).map(([t]) => t), ["Обзор Фантано", "🔎 YouTube Music", "🔎 SoundCloud", "🔎 AOTY"]);
 });
 
 test("an artist's albums without Fantano's review, and a card for one of them", async () => {
@@ -658,21 +674,21 @@ test("an artist's albums without Fantano's review, and a card for one of them", 
   assert.deepEqual(ep.reply_markup.inline_keyboard.flat(), [{ text: "💿 My Iron Lung · 1994 · EP", callback_data: `mb:${LUNG}` }]);
   calls = [];
   await press(OWNER, `mb:${BENDS}`);
-  const c = calls.find((x) => x.method === "sendPhoto");
-  assert.equal(c.photo, "https://cdn/bends.jpg");
-  assert.match(c.caption, new RegExp('^<b>Radiohead — The Bends</b> \\(1995\\)\n⚪ Фантано не обозревал · Alternative · 12 треков · 49 мин' +
-    '\n\n<b>Критики:</b> Pitchfork 10/10 · AllMusic 5/5\nЧарты и продажи: US #88 · UK #4 · UK 4× Platinum\n\n<a href='));
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  assert.equal(c.rich_message.media[0].media.media, "https://cdn/bends.jpg");
+  assert.match(cardBody(c), new RegExp('^<b>Radiohead — The Bends</b> \\(1995\\)\n⚪ Фантано не обозревал · Alternative · 12 треков · 49 мин' +
+    '\n\n<b>Критики:</b> Pitchfork 10/10 · AllMusic 5/5\nЧарты и продажи: US #88 · UK #4 · UK 4× Platinum<tg-button-row'));
   const btns = c.reply_markup.inline_keyboard.flat();
-  assert.deepEqual(cardLinks(c).map(([t]) => t), ["искать в YouTube Music", "искать в SoundCloud", "AOTY"]);
+  assert.deepEqual(cardLinks(c).map(([t]) => t), ["Deezer", "🔎 YouTube Music", "🔎 SoundCloud", "🔎 AOTY"]);
   assert.ok(btns.some((b) => b.callback_data === "f:k"));
   calls = [];
   mbDown = true; // MusicBrainz busy: the card is made from the list button's title and year
   await tgUpdate({ callback_query: { id: "q", from: { id: OWNER }, data: `mb:${BENDS}`, message: { message_id: 78, text: other.text, reply_markup: other.reply_markup } } });
-  assert.match(calls.find((x) => x.method === "sendPhoto").caption, /^<b>Radiohead — The Bends<\/b> \(1995\)\n⚪ Фантано не обозревал · Alternative · 12 треков/);
+  assert.match(cardBody(calls.find((x) => x.method === "sendRichMessage")), /^<b>Radiohead — The Bends<\/b> \(1995\)\n⚪ Фантано не обозревал · Alternative · 12 треков/);
   mbDown = false;
   calls = [];
   await press(OWNER, "dz:9"); // a reviewed album opened from Deezer gets the usual card
-  assert.match(calls.find((x) => x.method === "sendPhoto").caption, /^<b>Radiohead — Kid A<\/b>/);
+  assert.match(cardBody(calls.find((x) => x.method === "sendRichMessage")), /^<b>Radiohead — Kid A<\/b>/);
   calls = [];
   // «💿 Альбомы артиста» on a card of an album without a review: the artist's name comes from the saved card
   db.prepare("INSERT INTO unreviewed (id, artist_name, album) VALUES ('dz77', 'Radiohead', 'The Bends')").run();
@@ -801,8 +817,8 @@ test("Pink Floyd still gets studio albums with first-release years when MusicBra
   assert.equal(eps.reply_markup.inline_keyboard[0][0].text, "💿 1965: Their First Recordings · 2015 · EP");
   calls = [];
   await tap(albums[1].callback_data);
-  const card = calls.find((c) => c.method === "sendMessage");
-  assert.match(card.text, /^<b>Pink Floyd — The Division Bell<\/b> \(1994\)/);
+  const card = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(card), /^<b>Pink Floyd — The Division Bell<\/b> \(1994\)/);
   const later = card.reply_markup.inline_keyboard.flat().find((b) => /^m:wk[0-9a-f]+:later$/.test(b.callback_data || ""));
   assert.ok(later);
   await tap(later.callback_data);
@@ -813,10 +829,10 @@ test("Pink Floyd still gets studio albums with first-release years when MusicBra
   assert.match(saved.callback_data, /^wk:wk[0-9a-f]+$/);
   calls = [];
   await tap(saved.callback_data);
-  assert.match(calls.find((c) => c.method === "sendMessage").text, /The Division Bell<\/b> \(1994\)/);
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")), /The Division Bell<\/b> \(1994\)/);
   calls = [];
   await say(OWNER, "/start " + saved.callback_data.replace(":", "_"), isolatedWorker);
-  assert.match(calls.find((c) => c.method === "sendMessage").text, /The Division Bell<\/b> \(1994\)/);
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")), /The Division Bell<\/b> \(1994\)/);
 });
 
 test("Linkin Park keeps the same-title studio album, EP and concert releases in their own sections", async () => {
@@ -843,7 +859,7 @@ test("Linkin Park keeps the same-title studio album, EP and concert releases in 
   ]);
   calls = [];
   await tgUpdate({ callback_query: { id: "q", from: { id: OWNER }, data: `mb:${HYBRID_EP}`, message: ep } }, isolatedWorker);
-  assert.match(calls.find((c) => c.method === "sendMessage").text,
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")),
     /^<b>Linkin Park — Hybrid Theory<\/b> \(1999\)\n⚪ Фантано не обозревал · EP/);
   assert.ok(!fetched.some((u) => u.endsWith("/album/79")), "an EP does not get the studio album's artwork or tracks");
 });
@@ -887,21 +903,22 @@ test("an album without a review gets AOTY's genres, critics, tracklist and album
     c: [["Pitchfork", "8.2/10"], ["The Guardian", "4/5"], ["NME", "4/5"], ["Mojo", "4/5"]], tr: [["Wall of Eyes", 315], ["Teleharmonic", 344]],
     am: "https://music.apple.com/us/album/wall-of-eyes/1", bc: "https://thesmile.bandcamp.com/album/wall-of-eyes", sc: "https://soundcloud.com/thesmile/sets/wall-of-eyes" } };
   await press(OWNER, "dz:30");
-  const c = calls.find((x) => x.method === "sendPhoto");
+  const c = calls.find((x) => x.method === "sendRichMessage");
   assert.ok(fetched.includes("https://site/u/ra.json"));
   // AOTY's genres instead of Deezer's «Alternative»; Deezer's count and length stay; the table's year when Deezer gave none
-  assert.match(c.caption, /^<b>Radiohead — Wall of Eyes<\/b> \(2026\)\n⚪ Фантано не обозревал · art rock, psychedelic rock · 8 треков · 45 мин/);
-  assert.match(c.caption, /<b>Критики:<\/b> Pitchfork 8\.2\/10 · The Guardian 4\/5 · NME 4\/5 · AOTY 83\/100/);
-  assert.match(c.caption, /<blockquote expandable><b>Треклист<\/b>\n1\. Wall of Eyes 5:15\n2\. Teleharmonic 5:44<\/blockquote>/);
-  assert.deepEqual(cardLinks(c), [["искать в YouTube Music", "https://music.youtube.com/search?q=Radiohead%20Wall%20of%20Eyes"],
+  assert.match(cardBody(c), /^<b>Radiohead — Wall of Eyes<\/b> \(2026\)\n⚪ Фантано не обозревал · art rock, psychedelic rock · 8 треков · 45 мин/);
+  assert.match(cardBody(c), /<b>Критики:<\/b> Pitchfork 8\.2\/10 · The Guardian 4\/5 · NME 4\/5 · AOTY 83\/100/);
+  assert.match(cardBody(c), /<blockquote expandable><b>Треклист<\/b>\n1\. Wall of Eyes 5:15\n2\. Teleharmonic 5:44<\/blockquote>/);
+  assert.deepEqual(cardLinks(c), [
     ["Apple Music", "https://music.apple.com/us/album/wall-of-eyes/1"], ["SoundCloud", "https://soundcloud.com/thesmile/sets/wall-of-eyes"],
-    ["Bandcamp", "https://thesmile.bandcamp.com/album/wall-of-eyes"], ["AOTY", "https://www.albumoftheyear.org/search/?q=Radiohead%20Wall%20of%20Eyes"]]);
+    ["Bandcamp", "https://thesmile.bandcamp.com/album/wall-of-eyes"],
+    ["🔎 YouTube Music", "https://music.youtube.com/search?q=Radiohead%20Wall%20of%20Eyes"], ["🔎 AOTY", "https://www.albumoftheyear.org/search/?q=Radiohead%20Wall%20of%20Eyes"]]);
   assert.ok(!fetched.some((u) => u.startsWith("https://itunes.apple.com/"))); // the table's Apple link: no live search
 });
 
 test("an album without a review can be put off: it shows in «⏳ Послушать потом»", async () => {
   await press(OWNER, `mb:${BENDS}`);
-  const card = calls.find((x) => x.method === "sendPhoto");
+  const card = calls.find((x) => x.method === "sendRichMessage");
   const btns = card.reply_markup.inline_keyboard;
   // two a row; «♡ Понравилось» is its own mark (owner, 2026-11-02)
   assert.deepEqual(btns.slice(0, 2).map((r) => r.map((b) => b.text)), [["✓ Слушал", "♡ Понравилось"], ["⏳ Послушать потом", "✗ Не моё"]]);
@@ -917,8 +934,8 @@ test("an album without a review can be put off: it shows in «⏳ Послуша
 
 test("a reviewed album: Fantano's line, favourites with a player on the site, n-th review, «Вайб для чего?», put off", async () => {
   await press(OWNER, "a:p");
-  const c = calls.find((x) => x.method === "sendPhoto" || (x.method === "sendMessage" && /Moon/.test(x.text)));
-  const text = c.caption || c.text;
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  const text = cardBody(c);
   assert.match(text, /1-й из 2 обзоров артиста\n\n💬 <i>Radiohead return &amp; shine\.<\/i>\n★ Любимые у Фантано: DAYDREAMING, TRUE LOVE WAITS/);
   const btns = c.reply_markup.inline_keyboard.flat();
   assert.ok(btns.some((b) => b.text === "🔔 Следить") && btns.some((b) => b.text === "💿 Альбомы артиста" && b.callback_data === "da:p"));
@@ -1134,8 +1151,8 @@ test("a search without a review offers what Deezer has", async () => {
 
 test("random pick is a full card too", async () => {
   await say(OWNER, "🎲 Случайный из архива");
-  const c = calls.find((x) => x.method === "sendPhoto" || (x.method === "sendMessage" && /Случайный/.test(x.text)));
-  const body = c.caption || c.text;
+  const c = calls.find((x) => x.method === "sendRichMessage");
+  const body = cardBody(c);
   assert.match(body, /^🎲 Случайный из архива:\n\n<b>Radiohead — /);
   assert.ok(c.reply_markup.inline_keyboard.flat().some((b) => b.callback_data && b.callback_data.startsWith("f:")));
 });
@@ -1216,15 +1233,15 @@ test("a link from a pinned list: the card in the private chat, the «/start» it
   calls = [];
   await tgUpdate({ message: { chat: { type: "private" }, from: { id: OWNER }, message_id: 41, text: "/start a_k" } });
   assert.deepEqual(calls.filter((c) => c.method === "deleteMessage").map((c) => [c.chat_id, c.message_id]), [[OWNER, 41]]);
-  const shown = calls.find((c) => c.method === "sendPhoto" || (c.method === "sendMessage" && c.text.includes("Kid A")));
-  assert.ok((shown.caption || shown.text).includes("Radiohead — Kid A"));
+  const shown = calls.find((c) => c.method === "sendRichMessage");
+  assert.ok((cardBody(shown)).includes("Radiohead — Kid A"));
   assert.equal(shown.chat_id, OWNER);
   // someone new (tapped in the channel): greeted, then the card; nothing to delete
   calls = [];
   await tgUpdate({ message: { chat: { type: "private" }, from: { id: 3 }, message_id: 7, text: `/start mb_${BENDS}` } });
   assert.equal(calls.filter((c) => c.method === "deleteMessage").length, 0);
   assert.match(calls[0].text, /^<b>Привет!<\/b>/);
-  assert.ok(calls.some((c) => c.method === "sendPhoto" && c.chat_id === 3 && c.caption.includes("The Bends")));
+  assert.ok(calls.some((c) => c.method === "sendRichMessage" && c.chat_id === 3 && cardBody(c).includes("The Bends")));
 });
 
 test("start parameters: only a card's own kinds and safe characters", async () => {
@@ -1311,14 +1328,14 @@ test("a year-end post is collapsible, deduplicated and opens both existing and u
   assert.deepEqual(params, [`ye_${YEAR_END}_1`, `ye_${YEAR_END}_2`]);
   assert.ok(calls.every((c) => c.method !== "pinChatMessage" && c.method !== "editMessageText"));
   await say(OWNER, "/start " + params[0]);
-  let dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
-  assert.match(dm.caption || dm.text, /Radiohead — Kid A/);
-  assert.match(dm.caption || dm.text, /10\/10/);
+  let dm = calls.filter((c) => c.method === "sendRichMessage" && c.chat_id === OWNER).at(-1);
+  assert.match(cardBody(dm), /Radiohead — Kid A/);
+  assert.match(cardBody(dm), /10\/10/);
   await say(OWNER, "/start " + params[1]);
-  dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
-  assert.match(dm.caption || dm.text, /Radiohead — Kid A \(Other Edition\)/);
-  assert.doesNotMatch(dm.caption || dm.text, /10\/10/, "don't substitute the review of a different edition");
-  assert.match(dm.caption || dm.text, /В архиве бота нет карточки обзора/);
+  dm = calls.filter((c) => c.method === "sendRichMessage" && c.chat_id === OWNER).at(-1);
+  assert.match(cardBody(dm), /Radiohead — Kid A \(Other Edition\)/);
+  assert.doesNotMatch(cardBody(dm), /10\/10/, "don't substitute the review of a different edition");
+  assert.match(cardBody(dm), /В архиве бота нет карточки обзора/);
 });
 
 const ISOBEL = { id: "xuCjUE4uU6Y", video_id: "xuCjUE4uU6Y", artist_name: "Isobel",
@@ -1329,11 +1346,12 @@ test("existing Honorable Mentions deep link opens the unscored guest review of I
   await yearEnd({ list: { ...yearEndList, items: [{ artist: "Isobel", album: "scarlet", rank: null }] } });
   // Old public posts already carry this start payload; no edit or replacement is needed.
   await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?isobel")).default);
-  const dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
-  assert.match(dm.caption || dm.text, /Isobel — scarlet/);
-  assert.match(dm.caption || dm.text, /гостевой обзор/);
+  const dm = calls.filter((c) => c.method === "sendRichMessage" && c.chat_id === OWNER).at(-1);
+  assert.match(cardBody(dm), /Isobel — scarlet/);
+  assert.match(cardBody(dm), /гостевой обзор/);
   assert.match(JSON.stringify(dm), /xuCjUE4uU6Y/);
-  assert.doesNotMatch(dm.caption || dm.text, /\d+\/10|Не нашлось точной карточки|Doja Cat/);
+  assert.equal(cardLinks(dm)[0][0], "▶️ Гостевой обзор");
+  assert.doesNotMatch(cardBody(dm), /\d+\/10|Не нашлось точной карточки|Doja Cat/);
 });
 
 test("List Week falls back to the exact fresh channel card when the archive has not caught up", async () => {
@@ -1342,8 +1360,9 @@ test("List Week falls back to the exact fresh channel card when the archive has 
   globalThis.fetch = (url, options) => String(url).endsWith("reviews.json")
     ? Promise.resolve(Response.json([ISOBEL])) : previous(url, options);
   await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?recentIsobel")).default);
-  const dm = calls.filter((c) => ["sendPhoto", "sendMessage"].includes(c.method) && c.chat_id === OWNER).at(-1);
-  assert.match(dm.caption || dm.text, /гостевой обзор/);
+  const dm = calls.filter((c) => c.method === "sendRichMessage" && c.chat_id === OWNER).at(-1);
+  assert.match(cardBody(dm), /гостевой обзор/);
+  assert.equal(cardLinks(dm)[0][0], "▶️ Гостевой обзор");
   assert.match(JSON.stringify(dm), /xuCjUE4uU6Y/);
 });
 
@@ -1421,7 +1440,7 @@ test("«Наверстать» without marks asks after which album, then lists 
   assert.deepEqual(list.reply_markup.inline_keyboard[0], [{ text: "▶ С первого", callback_data: "qo:p" }]);
   calls = [];
   await say(OWNER, "kid a"); // the question was answered: a search again
-  assert.ok(calls.some((c) => c.method === "sendPhoto"));
+  assert.ok(calls.some((c) => c.method === "sendRichMessage"));
 });
 
 test("«после какого альбома?» is answered once: no match or a late answer is an ordinary search", async () => {
@@ -1431,7 +1450,7 @@ test("«после какого альбома?» is answered once: no match or 
   assert.match(calls.find((c) => c.method === "sendMessage").text, /^Среди обзоров такого не нашёл/);
   calls = [];
   await say(OWNER, "kid a"); // not taken as the answer any more
-  assert.ok(calls.some((c) => c.method === "sendPhoto"));
+  assert.ok(calls.some((c) => c.method === "sendRichMessage"));
   assert.ok(!calls.some((c) => /Наверстать<\/b>/.test(c.text || "")));
 
   await say(OWNER, "▶ Наверстать");
@@ -1470,23 +1489,23 @@ test("an old start not yet confirmed is asked about again, not remembered by sho
 
 test("a card from the list: «✓ Послушал → дальше» marks it, removes it and sends the next; the end gets the trophy", async () => {
   await say(OWNER, "/start q_x");
-  const first = calls.find((c) => c.method === "sendMessage" || c.method === "sendPhoto");
+  const first = calls.find((c) => c.method === "sendRichMessage");
   const kb = first.reply_markup.inline_keyboard;
   // no «✓ Слушал» next to «Послушал → дальше»; every mark moves on, so none overwrites another (owner, 2026-11-02)
   assert.deepEqual(kb[0], [{ text: "♡ Понравилось", callback_data: "lk:x" }, { text: "✓ Послушал → дальше", callback_data: "qd:x" }]);
   assert.deepEqual(kb[1], [{ text: "⏳ Потом → дальше", callback_data: "qd:x:later" }, { text: "✗ Не моё → дальше", callback_data: "qd:x:nope" }]);
   assert.deepEqual(kb[2], [{ text: "← Назад", callback_data: "qb:x" }, { text: "Пропустить →", callback_data: "qs:x" }]);
-  assert.match(first.caption || first.text, /^▶ <i>Навёрстываю · после этого ещё 2 обзора<\/i>/);
+  assert.match(cardBody(first), /^▶ <i>Навёрстываю · после этого ещё 2 обзора<\/i>/);
   calls = [];
   await press(OWNER, "qd:x", 901);
   assert.equal(db.prepare("SELECT status FROM marks WHERE user_id=? AND review_id='x'").get(OWNER).status, "done");
   assert.ok(calls.some((c) => c.method === "deleteMessage" && c.message_id === 901));
-  const next = calls.find((c) => c.method === "sendPhoto" || (c.method === "sendMessage" && /Moon/.test(c.text)));
-  assert.match(next.caption || next.text, /Radiohead — A Moon Shaped Pool/);
+  const next = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(next), /Radiohead — A Moon Shaped Pool/);
   calls = [];
   await press(OWNER, "qb:p", 905); // back: this card goes, the review before it comes again
   assert.ok(calls.some((c) => c.method === "deleteMessage" && c.message_id === 905));
-  const back = calls.find((c) => c.method === "sendPhoto" || c.method === "sendMessage");
+  const back = calls.find((c) => c.method === "sendRichMessage");
   assert.equal(back.reply_markup.inline_keyboard[0][1].callback_data, "qd:x");
   calls = [];
   await press(OWNER, "qs:p", 902); // skipped: not marked
@@ -1495,7 +1514,7 @@ test("a card from the list: «✓ Послушал → дальше» marks it, 
   await press(OWNER, "qd:p:later", 904); // put off: in «Послушать потом», this card goes, the next comes
   assert.equal(db.prepare("SELECT status FROM marks WHERE user_id=? AND review_id='p'").get(OWNER).status, "later");
   assert.ok(calls.some((c) => c.method === "deleteMessage" && c.message_id === 904));
-  assert.ok(calls.some((c) => (c.method === "sendPhoto" || c.method === "sendMessage") && /Навёрстываю/.test(c.caption || c.text || "")));
+  assert.ok(calls.some((c) => c.method === "sendRichMessage" && /Навёрстываю/.test(cardBody(c))));
   calls = [];
   await say(OWNER, "⏳ Послушать потом");
   assert.match(calls.find((c) => c.method === "sendMessage").text, /^Послушать потом: 1/);
@@ -1546,8 +1565,8 @@ test("«Наверстать» lists «Послушать потом» first, go
   assert.deepEqual(list.reply_markup.inline_keyboard[0], [{ text: "▶ С первого", callback_data: "qo:k" }]);
   calls = [];
   await press(OWNER, "qo:k");
-  const card = calls.find((c) => c.method === "sendPhoto" || c.method === "sendMessage");
-  assert.match(card.caption || card.text, /^▶ <i>Навёрстываю · послушать потом, это последний, потом новые обзоры<\/i>/);
+  const card = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(card), /^▶ <i>Навёрстываю · послушать потом, это последний, потом новые обзоры<\/i>/);
   assert.deepEqual(card.reply_markup.inline_keyboard.slice(0, 3), [
     [{ text: "♡ Понравилось", callback_data: "lk:k" }, { text: "✓ Послушал → дальше", callback_data: "qd:k:done:l" }],
     [{ text: "✗ Не моё → дальше", callback_data: "qd:k:nope:l" }, { text: "Пропустить →", callback_data: "qs:k:l" }],
@@ -1559,8 +1578,8 @@ test("«Наверстать» lists «Послушать потом» first, go
   // heard the newest review: the place stays after Obscure, so A Moon Shaped Pool (2016) comes next, not the trophy
   await press(OWNER, "qd:k:done:l", 910);
   assert.equal(db.prepare("SELECT status FROM marks WHERE user_id=? AND review_id='k'").get(OWNER).status, "done");
-  const next = calls.find((c) => c.method === "sendPhoto" || (c.method === "sendMessage" && /Moon/.test(c.text)));
-  assert.match(next.caption || next.text, /^▶ <i>Навёрстываю · после этого ещё 1 обзор<\/i>.*A Moon Shaped Pool/s);
+  const next = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(next), /^▶ <i>Навёрстываю · после этого ещё 1 обзор<\/i>.*A Moon Shaped Pool/s);
   assert.equal(next.reply_markup.inline_keyboard[0][1].callback_data, "qd:p");
   calls = [];
   await say(OWNER, "/listen"); // the list too goes on from the place, not from Kid A
@@ -1584,18 +1603,18 @@ test("the «Послушать потом» block: the first put off first, the 
   assert.ok(block.indexOf("start=q_k") < block.indexOf("start=q_p"), "Kid A, put off first, first");
   calls = [];
   await press(OWNER, "qo:k");
-  assert.match(calls.find((c) => c.method === "sendPhoto" || c.method === "sendMessage").caption, /^▶ <i>Навёрстываю · послушать потом, после этого ещё 1<\/i>/);
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")), /^▶ <i>Навёрстываю · послушать потом, после этого ещё 1<\/i>/);
   calls = [];
   await press(OWNER, "qd:k:done:l", 920); // Kid A leaves the block; the next is the block's next, not a newer review
-  const next = calls.find((c) => c.method === "sendPhoto" || (c.method === "sendMessage" && /Moon/.test(c.text)));
-  assert.match(next.caption || next.text, /^▶ <i>Навёрстываю · послушать потом, это последний, потом новые обзоры<\/i>.*A Moon Shaped Pool/s);
+  const next = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(next), /^▶ <i>Навёрстываю · послушать потом, это последний, потом новые обзоры<\/i>.*A Moon Shaped Pool/s);
   calls = [];
   await press(OWNER, "qb:p:l"); // Kid A was heard: nothing before it in the block now
   assert.equal(calls.find((c) => c.method === "sendMessage").text, "Это первый альбом в «Послушать потом».");
   calls = [];
   await press(OWNER, "qb:k:l"); // a card that has left the block goes back to the block's last
-  const last = calls.find((c) => c.method === "sendPhoto" || (c.method === "sendMessage" && /Moon/.test(c.text)));
-  assert.match(last.caption || last.text, /^▶ <i>Навёрстываю · послушать потом.*A Moon Shaped Pool/s);
+  const last = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(last), /^▶ <i>Навёрстываю · послушать потом.*A Moon Shaped Pool/s);
   calls = [];
   await press(OWNER, "qs:p:l"); // skipped: stays put off; the block is done and both reviews after Obscure are marked
   assert.equal(db.prepare("SELECT status FROM marks WHERE user_id=? AND review_id='p'").get(OWNER).status, "later");
@@ -1641,7 +1660,7 @@ test("a new album of a followed artist comes before Fantano's review, once; the 
   await tick(0);
   // the Deezer artist found through the reviewed Kid A; what is out already is only remembered
   assert.deepEqual({ ...db.prepare("SELECT dz_id FROM watched_artists").get() }, { dz_id: 399 });
-  assert.ok(!calls.some((c) => c.method === "sendPhoto" || c.method === "sendMessage"));
+  assert.ok(!calls.some((c) => c.method === "sendRichMessage" || c.method === "sendMessage"));
   await tick(1); // checked an hour ago: not again
   assert.equal(db.prepare("SELECT COUNT(*) n FROM new_releases").get().n, 0);
   freshAlbums = [
@@ -1652,20 +1671,21 @@ test("a new album of a followed artist comes before Fantano's review, once; the 
     { id: 31, title: "Announced", release_date: "2099-01-01", record_type: "album" }];
   calls = [];
   await tick(21);
-  const card = calls.filter((c) => c.method === "sendPhoto");
+  const card = calls.filter((c) => c.method === "sendRichMessage");
   assert.equal(card.length, 1); // the album only: no deluxe, single, or a live version of an old title
   assert.equal(card[0].chat_id, OWNER);
-  assert.equal(card[0].photo, "https://cdn/woe.jpg");
-  assert.match(card[0].caption, /^🔔 Новый альбом артиста, за которым ты следишь\n\n<b>Radiohead — Wall of Eyes<\/b>\n🆕 Вышел \d+ [а-я]+, обзоров пока нет · Alternative · 8 треков · 45 мин/);
+  assert.equal(card[0].rich_message.media[0].media.media, "https://cdn/woe.jpg");
+  assert.match(cardBody(card[0]), /^🔔 Новый альбом артиста, за которым ты следишь\n\n<b>Radiohead — Wall of Eyes<\/b>\n🆕 Вышел \d+ [а-я]+, обзоров пока нет · Alternative · 8 треков · 45 мин/);
+  assert.match(cardBody(card[0]), /<blockquote expandable><b>Треклист<\/b>\n1\. First &amp; Last 1:38<\/blockquote>/);
   assert.ok(!cardLinks(card[0]).some(([t]) => /Apple/.test(t))); // not found there: no link (a search link is lost on a Mac)
   assert.ok(card[0].reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "m:dz30:later"));
   calls = [];
   await tick(22);
   await tick(43);
-  assert.ok(!calls.some((c) => c.method === "sendPhoto")); // once
+  assert.ok(!calls.some((c) => c.method === "sendRichMessage")); // once
 });
 
-test("release notifications wait on a photo 429 and fall back to text for a rejected cover", async (t) => {
+test("release notifications respect 429 and retry a rejected cover without the image", async (t) => {
   await press(OWNER, "f:k");
   const midday = new Date();
   midday.setUTCHours(12, 0, 0, 0);
@@ -1687,15 +1707,19 @@ test("release notifications wait on a photo 429 and fall back to text for a reje
   calls = [];
   sendToTelegram = () => telegramError(429, { retry_after: 3600 });
   await tick();
-  assert.deepEqual(calls.map((c) => c.method), ["sendPhoto"]);
+  assert.deepEqual(calls.map((c) => c.method), ["sendRichMessage"]);
 
   time += 1800_000;
   await tick();
   assert.equal(calls.length, 1);
   time += 1800_000;
-  sendToTelegram = (call) => call.method === "sendPhoto" ? telegramError(400) : telegramOk();
+  sendToTelegram = (call) => call.rich_message?.media ? telegramError(400) : telegramOk();
   await tick();
-  assert.deepEqual(calls.map((c) => c.method), ["sendPhoto", "sendPhoto", "sendMessage"]);
+  assert.deepEqual(calls.map((c) => c.method), ["sendRichMessage", "sendRichMessage", "sendRichMessage"]);
+  assert.ok(calls[1].rich_message.media);
+  assert.ok(!calls[2].rich_message.media && !calls[2].rich_message.html.includes("<img"));
+  assert.equal(cardBody(calls[1]), cardBody(calls[2]));
+  assert.deepEqual(calls[1].reply_markup, calls[2].reply_markup);
 
   await tick();
   assert.equal(calls.length, 3);
@@ -1710,9 +1734,9 @@ test("new albums wait out the quiet hours", async () => {
   calls = [];
   await tick(night);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM new_releases").get().n, 1);
-  assert.ok(!calls.some((c) => c.method === "sendPhoto"));
+  assert.ok(!calls.some((c) => c.method === "sendRichMessage"));
   await tick(new Date(night.getTime() + 8 * 3600e3)); // 07:00 UTC, 10:00 in Moscow
-  assert.equal(calls.filter((c) => c.method === "sendPhoto").length, 1);
+  assert.equal(calls.filter((c) => c.method === "sendRichMessage").length, 1);
 });
 
 test("after «✓ Слушал»: one message with similar albums as buttons, or a word that there are none", async () => {
@@ -1721,7 +1745,7 @@ test("after «✓ Слушал»: one message with similar albums as buttons, or
   await press(OWNER, "m:k:done");
   const sent = calls.filter((c) => c.method === "sendMessage" && /Похожие|Пока не можем/.test(c.text || ""));
   assert.equal(sent.length, 1);
-  assert.ok(!calls.some((c) => c.method === "sendPhoto")); // no cards until one is pressed
+  assert.ok(!calls.some((c) => c.method === "sendRichMessage")); // no cards until one is pressed
   assert.match(sent[0].text, /^Похожие на <b>Radiohead — Kid A<\/b> по жанрам/);
   const btns = sent[0].reply_markup.inline_keyboard.flat();
   assert.ok(btns.some((b) => b.callback_data === "a:p")); // A Moon Shaped Pool: art rock, 8
@@ -1743,23 +1767,25 @@ test("same-title catalog albums have separate cards and reopen by ID from saved 
   assert.deepEqual(list.reply_markup.inline_keyboard.flat().map((b) => b.callback_data), ["av:1015", "av:1018"]);
   calls = [];
   await press(OWNER, "av:1018");
-  const blue = calls.find((c) => c.method === "sendMessage" && c.text.includes("Blue Album"));
-  assert.match(blue.text, /My Name Is Jonas/);
-  assert.doesNotMatch(blue.text, /Photograph/);
-  assert.match(blue.text, /https:\/\/music\.apple\.com\/us\/album\/blue\/1/);
+  const blue = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(blue), /My Name Is Jonas/);
+  assert.doesNotMatch(cardBody(blue), /Photograph/);
+  assert.match(cardBody(blue), /https:\/\/music\.apple\.com\/us\/album\/blue\/1/);
+  assert.match(blue.rich_message.html, /style="success" url="https:\/\/www\.albumoftheyear\.org\/album\/1018-weezer-weezer-blue-album\.php">AOTY/);
+  assert.doesNotMatch(blue.rich_message.html, /🔎 AOTY|style="primary"/);
   await press(OWNER, "m:av1018:later");
   calls = [];
   await press(OWNER, "av:1015");
-  const green = calls.find((c) => c.method === "sendMessage" && c.text.includes("Green Album"));
-  assert.match(green.text, /Photograph/);
-  assert.doesNotMatch(green.text, /My Name Is Jonas/);
+  const green = calls.find((c) => c.method === "sendRichMessage");
+  assert.match(cardBody(green), /Photograph/);
+  assert.doesNotMatch(cardBody(green), /My Name Is Jonas/);
   await press(OWNER, "lk:av1015");
   calls = [];
   await say(OWNER, "/liked");
   assert.match(calls.find((c) => c.method === "sendMessage").text, /start=av_1015/);
   calls = [];
   await say(OWNER, "/start av_1015");
-  assert.match(calls.find((c) => c.method === "sendMessage").text, /Photograph/);
+  assert.match(cardBody(calls.find((c) => c.method === "sendRichMessage")), /Photograph/);
   calls = [];
   await say(OWNER, "/later");
   assert.equal(calls.find((c) => c.method === "sendMessage").reply_markup.inline_keyboard[0][0].callback_data, "av:1018");
@@ -1843,12 +1869,12 @@ test("an existing List Week album link opens a catalog cover, tracklist and play
     return previous(url, options);
   };
   await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?yearEndCatalog")).default);
-  const card = calls.find(x => x.method === "sendPhoto" && x.chat_id === OWNER);
-  assert.equal(card.photo, "https://cdn/record.jpg");
-  assert.match(card.caption, /Example — Record/);
-  assert.match(card.caption, /Треклист/);
-  assert.match(card.caption, /Opening 2:03/);
-  assert.match(card.caption, /https:\/\/www.deezer.com\/album\/7/);
+  const card = calls.find(x => x.method === "sendRichMessage" && x.chat_id === OWNER);
+  assert.equal(card.rich_message.media[0].media.media, "https://cdn/record.jpg");
+  assert.match(cardBody(card), /Example — Record/);
+  assert.match(cardBody(card), /Треклист/);
+  assert.match(cardBody(card), /Opening 2:03/);
+  assert.match(cardBody(card), /https:\/\/www.deezer.com\/album\/7/);
 });
 
 test("a List Week album can use Apple artwork and ordered tracks when Deezer has no match", async () => {
@@ -1870,10 +1896,10 @@ test("a List Week album can use Apple artwork and ordered tracks when Deezer has
     return previous(url, options);
   };
   await say(OWNER, "/start ye_mTkik_PXGnY_1", (await import("../src/index.js?yearEndApple")).default);
-  const card = calls.find(x => x.method === "sendPhoto" && x.chat_id === OWNER);
-  assert.equal(card.photo, "https://cdn/600x600bb.jpg");
-  assert.match(card.caption, /1\. First\n2\. Second/);
-  assert.match(card.caption, /https:\/\/music.apple.com\/us\/album\/record\/7/);
+  const card = calls.find(x => x.method === "sendRichMessage" && x.chat_id === OWNER);
+  assert.equal(card.rich_message.media[0].media.media, "https://cdn/600x600bb.jpg");
+  assert.match(cardBody(card), /1\. First\n2\. Second/);
+  assert.match(cardBody(card), /https:\/\/music.apple.com\/us\/album\/record\/7/);
 });
 
 test("old List Week links use saved catalog data and resolve a review under a different title", async () => {
@@ -1895,15 +1921,15 @@ test("old List Week links use saved catalog data and resolve a review under a di
     ] })) : previous(url, opts);
   const app = (await import("../src/index.js?year-end-saved-catalog")).default;
   for (const start of starts) await say(OWNER, "/start " + start, app);
-  const [review, record] = calls.filter(x => x.method === "sendPhoto" && x.chat_id === OWNER);
-  assert.equal(review.photo, cover);
-  assert.match(review.caption, /M\.I\.A\. — M\.I\.7/);
-  assert.match(review.caption, /NOT GOOD/);
-  assert.ok(review.caption.includes(mia.url) && review.caption.includes(apple));
-  assert.match(review.caption, /Prayer 1:59/);
-  assert.equal(record.photo, cover);
-  assert.match(record.caption, /First 2:01/);
-  assert.match(record.caption, /https:\/\/music.apple.com\/us\/album\/record\/1/);
+  const [review, record] = calls.filter(x => x.method === "sendRichMessage" && x.chat_id === OWNER);
+  assert.equal(review.rich_message.media[0].media.media, cover);
+  assert.match(cardBody(review), /M\.I\.A\. — M\.I\.7/);
+  assert.match(cardBody(review), /NOT GOOD/);
+  assert.ok(cardBody(review).includes(mia.url) && cardBody(review).includes(apple));
+  assert.match(cardBody(review), /Prayer 1:59/);
+  assert.equal(record.rich_message.media[0].media.media, cover);
+  assert.match(cardBody(record), /First 2:01/);
+  assert.match(cardBody(record), /https:\/\/music.apple.com\/us\/album\/record\/1/);
   assert.equal(yearEndPosts().length, 1);
 });
 
@@ -1972,4 +1998,55 @@ test("Top 50 edits the existing message once with pinned links and preserves mis
   assert.equal(edits[0].message, 123);
   assert.ok(edits[0].text.includes("?start=a_" + ISOBEL.id));
   assert.ok(edits[0].text.includes("?start=ye_" + id + "_2"));
+});
+
+test("a fresh review reuses the channel image and the direct links, with private actions", async () => {
+  env.SITE_LIVE = "1";
+  const previous = globalThis.fetch;
+  const fresh = { ...ARCHIVE[0], tg_cover: "saved-file-id", covers: ["https://cdn/other.jpg"],
+    tracks: [{ title: "A & B <demo>", sec: 123 }], ai: { best_tracks: ["A & B"] },
+    links: { youtube_album: "https://music.youtube.com/watch?v=video&list=album", apple: "https://music.apple.com/album/1",
+      bandcamp: "https://artist.bandcamp.com/", soundcloud: "https://soundcloud.com/a/sets/b" } };
+  globalThis.fetch = (url, opts) => String(url).endsWith("reviews.json") ? Promise.resolve(Response.json([fresh])) : previous(url, opts);
+  await say(OWNER, "/start a_k", (await import("../src/index.js?fresh-card")).default);
+  const msg = calls.find(c => c.method === "sendRichMessage");
+  assert.equal(msg.rich_message.media[0].media.media, "saved-file-id");
+  const html = msg.rich_message.html;
+  assert.ok(html.includes("Треклист</b> (★ — выделил Фантано)<br>1. A &amp; B &lt;demo&gt; 2:03 ★"));
+  assert.ok(html.includes('style="success" url="https://music.youtube.com/watch?v=video&amp;list=album">YouTube Music'));
+  assert.deepEqual(cardLinks(msg).map(([label]) => label), ["▶️ Обзор Фантано", "🌐 На нашем сайте",
+    "YouTube Music", "Apple Music", "SoundCloud", "Bandcamp артиста", "🔎 AOTY"]);
+  assert.equal(html.match(/<tg-button-row/g).length, 4);
+  const message = { chat: { id: OWNER, type: "private" }, message_id: 901, reply_markup: msg.reply_markup, rich_message: { blocks: [] } };
+  calls = [];
+  await tgUpdate({ update_id: 990, callback_query: { id: "like", from: { id: OWNER }, data: "lk:k", message } });
+  const edit = calls.find(c => c.method === "editMessageReplyMarkup");
+  assert.equal(edit.message_id, 901);
+  assert.equal(edit.reply_markup.inline_keyboard[0][1].text, "♥ Понравилось");
+  assert.ok(!calls.some(c => c.method === "sendRichMessage" || c.method === "editMessageText"));
+});
+
+test("a rejected rich body falls back to bounded HTML with the same actions and links", async () => {
+  rtAl = { cv: "https://cdn/cover", t: Array.from({ length: 500 }, (_, i) => ["Long title " + i, 61]) };
+  sendToTelegram = call => call.method === "sendRichMessage" ? telegramError(400) : telegramOk();
+  await say(OWNER, "kid a");
+  assert.deepEqual(calls.map(c => c.method), ["sendRichMessage", "sendRichMessage", "sendMessage"]);
+  const [first, second, fallback] = calls;
+  assert.ok(first.rich_message.media && !second.rich_message.media);
+  assert.match(first.rich_message.html, /500\. Long title 499/);
+  assert.ok(fallback.text.replace(/<[^>]+>/g, "").length <= 4096);
+  assert.ok(fallback.text.includes('href="https://t.me/bot?start=t_k">… ещё'));
+  assert.ok(fallback.text.includes('href="https://youtu.be/kidavideo01"'));
+  assert.doesNotMatch(fallback.text, /<tg-button|<br>|<img/);
+  assert.deepEqual(first.reply_markup, fallback.reply_markup);
+});
+
+test("no immediate duplicate card on uncertain delivery, throttling or a blocked bot", async () => {
+  for (const fail of [() => { throw new Error("lost reply"); }, () => telegramError(429),
+    () => telegramError(500), () => telegramError(403), () => Response.json({})]) {
+    calls = [];
+    sendToTelegram = fail;
+    await say(OWNER, "kid a");
+    assert.deepEqual(calls.map(c => c.method), ["sendRichMessage"]);
+  }
 });
