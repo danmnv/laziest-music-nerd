@@ -1186,7 +1186,9 @@ test("the Fantano link sends a separate private message with three links to ordi
   assert.equal(about.chat_id, OTHER);
   assert.equal(about.parse_mode, "HTML");
   assert.deepEqual(about.link_preview_options, { is_disabled: true });
-  assert.match(about.text, /^Каждый день на стриминги/);
+  assert.ok(about.text.startsWith("<b>При чём здесь Энтони Фантано?</b>"));
+  assert.ok(about.text.includes("«Единственный музыкальный критик, который имеет значение (если вам меньше 25)»"));
+  assert.equal(about.text.match(/<a\b/g)?.length, 3, "only the three artist names are linked");
   const links = [...about.text.matchAll(/<a href="https:\/\/t\.me\/bot\?start=([a-z_]+)">([^<]+)<\/a>/g)];
   assert.deepEqual(links.map((match) => match[2]), ["Drake", "Taylor Swift", "Death Grips"]);
 
